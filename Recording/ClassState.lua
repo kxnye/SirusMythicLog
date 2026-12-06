@@ -4,11 +4,11 @@ local ClassState = {}
 ns.ClassState = ClassState
 
 local D = ns.Data
-local Store, Recorder = ns.Store, ns.Recorder
-local Escape = ns.Escape
+local Stream, Recorder = ns.Stream, ns.Recorder
+local Esc, Hex = ns.Esc, ns.Hex
 
-local Write, Run, Now, Ms = Store.Write, Recorder.Run, Recorder.Now, Recorder.Ms
-local format, match, floor, abs = string.format, string.match, math.floor, math.abs
+local Put, Run, Now = Stream.Put, Recorder.Run, Recorder.Abs
+local match, floor, abs = string.match, math.floor, math.abs
 local UnitPower, UnitPowerMax, GetComboPoints = UnitPower, UnitPowerMax, GetComboPoints
 local GetInventoryItemLink = GetInventoryItemLink
 
@@ -16,14 +16,6 @@ local PLAYER, PET = "", "e"
 local ENCHANT_JITTER = 1000
 local RUNES = 6
 local GEAR_SLOTS = 19
-
-local FIELDS = Recorder.FIELDS
-FIELDS[#FIELDS + 1] = { "Q", "t,u,k,v,mx" }
-FIELDS[#FIELDS + 1] = { "U", "t,r,k,sr,d" }
-FIELDS[#FIELDS + 1] = { "TM", "t,slot,name,sr,d" }
-FIELDS[#FIELDS + 1] = { "WE", "t,slot,er,ch,name" }
-FIELDS[#FIELDS + 1] = { "Z", "t,k,v" }
-FIELDS[#FIELDS + 1] = { "EQ", "t,slot,item" }
 
 local frame = CreateFrame("Frame")
 local class
@@ -36,11 +28,15 @@ local enchantEnd, enchantCharges = {}, {}
 local toggles = {}
 local gear = {}
 
-local function PowerLine(t, u, code, v, mx)
+local function Ms(at)
+    return floor(at * 1000 + 0.5)
+end
+
+local function PowerLine(u, code, v, mx)
     if mx then
-        return format("Q;%d;%s;%s;%d;%d", t, u, code, v, mx)
+        return ";" .. u .. ";" .. code .. ";" .. Hex(v) .. ";" .. Hex(mx)
     end
-    return format("Q;%d;%s;%s;%d", t, u, code, v)
+    return ";" .. u .. ";" .. code .. ";" .. Hex(v)
 end
 
 local function Track(u)
@@ -61,11 +57,11 @@ function ClassState.Power(t, u, code, v, mx)
     end
     mx = limits[code]
     if lastUnit == u and lastCode == code and lastT == t
-        and Store.ReplaceLast(lastIndex, PowerLine(t, u, code, v, mx ~= lastMax and mx or nil)) then
+        and Stream.Replace(lastIndex, "Q", PowerLine(u, code, v, mx ~= lastMax and mx or nil)) then
         return
     end
     lastUnit, lastCode, lastT, lastMax = u, code, t, oldMax
-    lastIndex = Write(PowerLine(t, u, code, v, mx ~= oldMax and mx or nil))
+    lastIndex = Put(t, "Q", PowerLine(u, code, v, mx ~= oldMax and mx or nil))
 end
 
 ClassState.Track = Track
@@ -136,14 +132,14 @@ local function WriteRune(t, rune)
     end
     if runeKind[rune] == kind and runeStart[rune] == start then return end
     runeKind[rune], runeStart[rune] = kind, start
-    local line
+    local rest
     if start > 0 then
-        line = format("U;%d;%d;%d;%d;%d", t, rune, kind, Ms(start) - t, floor(duration * 1000 + 0.5))
+        rest = ";" .. Hex(rune) .. ";" .. Hex(kind) .. ";" .. Hex(Ms(start) - t) .. ";" .. Hex(floor(duration * 1000 + 0.5))
     else
-        line = format("U;%d;%d;%d", t, rune, kind)
+        rest = ";" .. Hex(rune) .. ";" .. Hex(kind)
     end
-    if runeT[rune] == t and Store.ReplaceLast(runeIndex[rune], line) then return end
-    runeT[rune], runeIndex[rune] = t, Write(line)
+    if runeT[rune] == t and Stream.Replace(runeIndex[rune], "U", rest) then return end
+    runeT[rune], runeIndex[rune] = t, Put(t, "U", rest)
 end
 
 local function WriteRunes(t)
@@ -166,13 +162,13 @@ local function WriteTotem(t, slot)
     if not have or not name or name == "" then
         if totemName[slot] then
             totemName[slot], totemStart[slot] = nil, nil
-            Write(format("TM;%d;%d", t, slot))
+            Put(t, "TM", ";" .. Hex(slot))
         end
         return
     end
     if totemName[slot] == name and totemStart[slot] == start then return end
     totemName[slot], totemStart[slot] = name, start
-    Write(format("TM;%d;%d;%s;%d;%d", t, slot, Escape(name), Ms(start) - t, floor(duration * 1000 + 0.5)))
+    Put(t, "TM", ";" .. Hex(slot) .. ";" .. Esc(name) .. ";" .. Hex(Ms(start) - t) .. ";" .. Hex(floor(duration * 1000 + 0.5)))
 end
 
 local function WriteTotems(t)
@@ -208,7 +204,7 @@ local function WriteEnchant(t, slot, has, expiration, charges)
     if not has then
         if enchantEnd[slot] then
             enchantEnd[slot], enchantCharges[slot] = nil, nil
-            Write(format("WE;%d;%d", t, slot))
+            Put(t, "WE", ";" .. Hex(slot))
         end
         return
     end
@@ -217,7 +213,8 @@ local function WriteEnchant(t, slot, has, expiration, charges)
     local known = enchantEnd[slot]
     if known and charges == enchantCharges[slot] and abs(ends - known) < ENCHANT_JITTER then return end
     enchantEnd[slot], enchantCharges[slot] = ends, charges
-    Write(format("WE;%d;%d;%d;%d;%s", t, slot, expiration, charges, Escape(EnchantName(slot))))
+    local name = EnchantName(slot)
+    Put(t, "WE", ";" .. Hex(slot) .. ";" .. Hex(expiration) .. ";" .. Hex(charges) .. (name ~= "" and (";" .. Esc(name)) or ""))
 end
 
 local function WriteEnchants(t)
@@ -226,16 +223,37 @@ local function WriteEnchants(t)
     WriteEnchant(t, D.WEAPON_SLOTS[2], off, offLeft, offCharges)
 end
 
-local function WriteGear(t)
+local function EquipTips(slot, link)
+    ns.Jobs.Add("eqtip", function()
+        local lines, _, pending = ns.Snapshot.TooltipLines(slot)
+        if not Recorder.Active() or gear[slot] ~= link then return end
+        local t = Now()
+        if pending then
+            Put(t, "W", ";eqwait;" .. slot)
+            return
+        end
+        for n, text in ipairs(lines) do
+            Put(t, "W", ";eqtip;" .. Esc(slot .. "," .. n .. "," .. text))
+        end
+    end, true)
+end
+
+local function WriteGear(t, initial)
     for slot = 1, GEAR_SLOTS do
         local link = GetInventoryItemLink("player", slot)
         if link ~= gear[slot] then
             gear[slot] = link
             local item = link and match(link, "item:([^|]+)")
             if item then
-                Write(format("EQ;%d;%d;%s", t, slot, item))
+                Put(t, "EQ", ";" .. Hex(slot) .. ";" .. Esc(item))
             else
-                Write(format("EQ;%d;%d", t, slot))
+                Put(t, "EQ", ";" .. Hex(slot))
+            end
+            if initial == false then
+                Recorder.Equipped(slot, t)
+                if item then
+                    EquipTips(slot, link)
+                end
             end
         end
     end
@@ -243,7 +261,7 @@ end
 
 local function OnInventory()
     local t = Now()
-    WriteGear(t)
+    WriteGear(t, false)
     WriteEnchants(t)
 end
 
@@ -251,7 +269,7 @@ local function Toggle(t, key, on)
     local value = on and 1 or 0
     if toggles[key] == value then return end
     toggles[key] = value
-    Write(format("Z;%d;%s;%d", t, key, value))
+    Put(t, "Z", ";" .. key .. ";" .. value)
 end
 
 local function AutoRepeat()
@@ -307,6 +325,8 @@ frame:SetScript("OnEvent", function(self, event, unit, ...)
     Run(handler, event, event, unit, ...)
 end)
 
+local listening = false
+
 function ClassState.Begin(t, links)
     local _
     _, class = UnitClass("player")
@@ -335,15 +355,12 @@ function ClassState.Begin(t, links)
     end
     if class == "DEATHKNIGHT" then
         WriteRunes(t)
-        frame:RegisterEvent("RUNE_POWER_UPDATE")
-        frame:RegisterEvent("RUNE_TYPE_UPDATE")
     end
     if class == "WARLOCK" then
         WriteShards(t)
-        frame:RegisterEvent("BAG_UPDATE")
     end
     WriteTotems(t)
-    WriteGear(t)
+    WriteGear(t, true)
     WriteEnchants(t)
     local attack = GetSpellInfo(D.ATTACK_SPELL)
     Toggle(t, "aa", attack and IsCurrentSpell(attack))
@@ -352,6 +369,15 @@ function ClassState.Begin(t, links)
         Toggle(t, "pa", IsPetAttackActive and IsPetAttackActive())
     end
 
+    if listening then return end
+    listening = true
+    if class == "DEATHKNIGHT" then
+        frame:RegisterEvent("RUNE_POWER_UPDATE")
+        frame:RegisterEvent("RUNE_TYPE_UPDATE")
+    end
+    if class == "WARLOCK" then
+        frame:RegisterEvent("BAG_UPDATE")
+    end
     for event in pairs(PLAYER_UNIT_HANDLERS) do
         if event == "UNIT_POWER" then
             pcall(ns.RegisterUnit, frame, event, "player")
@@ -376,6 +402,7 @@ function ClassState.Poll(t)
 end
 
 function ClassState.Stop()
+    listening = false
     frame:UnregisterAllEvents()
     return { power = powerEvents, powerUnit = powerUnitEvents }
 end

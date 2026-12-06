@@ -4,36 +4,43 @@ local Recorder = {}
 ns.Recorder = Recorder
 
 local D = ns.Data
-local Store, Target, Boss, Cache, Jobs = ns.Store, ns.Target, ns.Boss, ns.Cache, ns.Jobs
-local Escape, NumberText, KV = ns.Escape, ns.NumberText, ns.KV
+local Store, Stream, Target, Boss, Cache, Jobs = ns.Store, ns.Stream, ns.Target, ns.Boss, ns.Cache, ns.Jobs
+local Hex, Esc, KV, NumberText = ns.Hex, ns.Esc, ns.KV, ns.NumberText
 
-local Write = Store.Write
+local Row, Timed, Put = Stream.Row, Stream.Timed, Stream.Put
 local format, floor, select, tostring, next = string.format, math.floor, select, tostring, next
 local concat = table.concat
-local pcall, debugprofilestop, GetTime, UnitAura, UnitOnTaxi = pcall, debugprofilestop, GetTime, UnitAura, UnitOnTaxi
+local pcall, debugprofilestop, GetTime, UnitOnTaxi = pcall, debugprofilestop, GetTime, UnitOnTaxi
 
 local ERROR_CAP = 20
-local UNKNOWN_CAP = 512
-local ITEM_SLOTS = { 10, 13, 14 }
+local SAMPLE_MS = 500
+local SUBJECT_CAP = 32
+local ZODIAC_RAW = "HARMFUL|NOT_CANCELABLE"
+local PROBE_50172 = { 50170, 50171, 50172 }
+local CVARS = { "reducedLagTolerance", "MaxSpellStartRecoveryOffset" }
 
-local active = false
+local active, live = false, false
 local t0, t0ms = 0, 0
 local probes = {}
 local errors, errorCount, errorKinds = {}, 0, 0
 local cpuMs, cpuMax, cpuBy = 0, 0, {}
+local cpuMaxBy, cpuMaxT, cpuMaxFrame
+local firstPart = true
+local apiCost, apiRun, apiTimer, MeasureApi
+local APICOST_N, APICOST_ROUNDS, APICOST_GAP, CLOCK_READS = 2, 64, 0.05, 1000
+
+local function Abs()
+    return floor(GetTime() * 1000 + 0.5)
+end
 
 local function Now()
     return floor((GetTime() - t0) * 1000 + 0.5)
 end
 
-local function Ms(at)
-    return floor((at - t0) * 1000 + 0.5)
-end
-
 local function Probe(key, value)
-    if probes[key] then return end
+    if probes[key] or not active then return end
     probes[key] = true
-    Write(ns.ProbeLine(key, value))
+    Stream.RawLine(ns.ProbeLine(key, value), Abs())
 end
 
 local function Fail(where, err)
@@ -42,7 +49,11 @@ local function Fail(where, err)
     if errors[text] or errorKinds >= ERROR_CAP then return end
     errors[text] = true
     errorKinds = errorKinds + 1
-    Write(format("E;%d;%s;%s", Now(), where, Escape(text)))
+    if live then
+        Put(Abs(), "E", ";" .. Esc(where) .. ";" .. Esc(text))
+    else
+        Store.AddError(KV("ERROR", "time", ns.Stamp(), "where", where, "text", text))
+    end
     ns.SayError()
 end
 
@@ -51,14 +62,17 @@ local function AddCpu(where, spent)
     cpuBy[where] = (cpuBy[where] or 0) + spent
     if spent > cpuMax then
         cpuMax = spent
+        cpuMaxBy, cpuMaxT, cpuMaxFrame = where, active and Now() or nil, Stream.Frame()
     end
 end
 
+local Enter, Leave = ns.Enter, ns.Leave
+
 local function Run(handler, where, ...)
     local inner = Jobs.spent
-    local start = debugprofilestop()
+    local at = Enter()
     local ok, err = pcall(handler, ...)
-    AddCpu(where, debugprofilestop() - start - (Jobs.spent - inner))
+    AddCpu(where, Leave(at) - (Jobs.spent - inner))
     if not ok then
         Fail(where, err)
     end
@@ -72,100 +86,163 @@ local function Try(where, handler, ...)
 end
 
 Recorder.Now = Now
-Recorder.Ms = Ms
+Recorder.Abs = Abs
 Recorder.Probe = Probe
 Recorder.Run = Run
-
-local statFields = {}
-
-local function Field(name, read, group)
-    statFields[#statFields + 1] = { name = name, read = read, group = group }
+Recorder.Fail = Fail
+Recorder.Warn = function(code, value)
+    if not live then return end
+    Stream.Force(Abs(), "W", ";" .. code .. ";" .. Esc(value))
 end
 
-local function Rating(id)
-    return function()
-        return GetCombatRating(id)
-    end
-end
+local GetSpellHitModifier = GetSpellHitModifier or function() return 0 end
+local GetHitModifier = GetHitModifier or function() return 0 end
 
-local function RatingBonus(id)
-    return function()
-        return GetCombatRatingBonus(id)
-    end
-end
-
-for school = 2, 7 do
-    Field("sp" .. school, function()
-        return GetSpellBonusDamage(school)
-    end, "sp")
+local SHEET = {}
+local function F(name, group)
+    SHEET[#SHEET + 1] = { name = name, group = group }
 end
 for school = 2, 7 do
-    Field("cr" .. school, function()
-        return GetSpellCritChance(school)
-    end, "cr")
+    F("sp" .. school, "sp")
 end
-Field("heal", GetSpellBonusHealing)
-Field("ap", function()
-    local base, pos, neg = UnitAttackPower("player")
-    return base + pos + neg
-end)
-Field("rap", function()
-    local base, pos, neg = UnitRangedAttackPower("player")
-    return base + pos + neg
-end)
-Field("mcr", GetCritChance)
-Field("rcr", GetRangedCritChance)
-Field("hit", Rating(8))
-Field("hitp", RatingBonus(8))
-Field("mhitp", RatingBonus(6))
-Field("rhitp", RatingBonus(7))
-Field("crr", Rating(11))
-Field("hr", Rating(20))
-Field("hp", RatingBonus(20))
-Field("mhp", RatingBonus(18))
-Field("rhp", RatingBonus(19))
-Field("exr", Rating(24))
-Field("ex", GetExpertise)
-Field("arr", Rating(25))
-Field("arp", GetArmorPenetration)
-for stat, name in ipairs(D.STAT_KEY) do
-    Field(name, function()
-        local _, effective = UnitStat("player", stat)
-        return effective
-    end)
+for school = 2, 7 do
+    F("cr" .. school, "cr")
 end
-Field("arm", function()
-    local _, effective = UnitArmor("player")
-    return effective
-end)
-Field("mmax", function()
-    return UnitPowerMax("player", 0)
-end)
-Field("form", GetShapeshiftForm)
-Field("ms", function()
-    return (UnitAttackSpeed("player"))
-end)
-Field("os", function()
-    local _, off = UnitAttackSpeed("player")
-    return off
-end)
-Field("rs", function()
-    return (UnitRangedDamage("player"))
-end)
+for _, name in ipairs({ "heal", "ap", "rap", "mcr", "rcr", "hit", "hitp", "mhitp", "rhitp", "crr", "hr", "hp", "mhp",
+    "rhp", "exr", "ex", "arr", "arp" }) do
+    F(name)
+end
+for _, name in ipairs(D.STAT_KEY) do
+    F(name)
+end
+for _, name in ipairs({ "arm", "mmax", "form", "ms", "os", "rs" }) do
+    F(name)
+end
+for _, name in ipairs(D.STAT_KEY) do
+    F(name .. "b")
+    F(name .. "p")
+    F(name .. "n")
+end
+for _, name in ipairs({ "apb", "app", "apn", "rapb", "rapp", "rapn", "mdmin", "mdmax", "odmin", "odmax", "mdp", "mdn",
+    "mdpct", "rdmin", "rdmax", "rdp", "rdn", "rdpct", "armb", "armr", "armp", "armn", "def", "defm", "dodge", "parry",
+    "block", "bv", "shm", "hm", "pen", "exo" }) do
+    F(name)
+end
+for school = 1, 6 do
+    F("r" .. school)
+    F("r" .. school .. "b")
+    F("r" .. school .. "p")
+    F("r" .. school .. "n")
+end
+F("mreg")
+F("mregc")
+F("hpmax")
 
-local function Sparse(tag, fields)
+local statTotals = {}
+
+local function ReadSheet(out)
+    local i = 0
+    for school = 2, 7 do
+        i = i + 1
+        out[i] = GetSpellBonusDamage(school)
+    end
+    for school = 2, 7 do
+        i = i + 1
+        out[i] = GetSpellCritChance(school)
+    end
+    local apBase, apPos, apNeg = UnitAttackPower("player")
+    local rapBase, rapPos, rapNeg = UnitRangedAttackPower("player")
+    local ex, exo = GetExpertise()
+    out[i + 1] = GetSpellBonusHealing()
+    out[i + 2] = apBase + apPos + apNeg
+    out[i + 3] = rapBase + rapPos + rapNeg
+    out[i + 4] = GetCritChance()
+    out[i + 5] = GetRangedCritChance()
+    out[i + 6] = GetCombatRating(8)
+    out[i + 7] = GetCombatRatingBonus(8)
+    out[i + 8] = GetCombatRatingBonus(6)
+    out[i + 9] = GetCombatRatingBonus(7)
+    out[i + 10] = GetCombatRating(11)
+    out[i + 11] = GetCombatRating(20)
+    out[i + 12] = GetCombatRatingBonus(20)
+    out[i + 13] = GetCombatRatingBonus(18)
+    out[i + 14] = GetCombatRatingBonus(19)
+    out[i + 15] = GetCombatRating(24)
+    out[i + 16] = ex
+    out[i + 17] = GetCombatRating(25)
+    out[i + 18] = GetArmorPenetration()
+    i = i + 18
+    local stats = statTotals
+    for stat = 1, 5 do
+        local base, effective, pos, neg = UnitStat("player", stat)
+        i = i + 1
+        out[i] = effective
+        stats[stat * 3 - 2], stats[stat * 3 - 1], stats[stat * 3] = base, pos, neg
+    end
+    local armBase, arm, armRaw, armPos, armNeg = UnitArmor("player")
+    local mainSpeed, offSpeed = UnitAttackSpeed("player")
+    local rangedSpeed, rangedMin, rangedMax, rangedPos, rangedNeg, rangedPct = UnitRangedDamage("player")
+    out[i + 1] = arm
+    out[i + 2] = UnitPowerMax("player", 0)
+    out[i + 3] = GetShapeshiftForm()
+    out[i + 4] = mainSpeed
+    out[i + 5] = offSpeed
+    out[i + 6] = rangedSpeed
+    i = i + 6
+    for k = 1, 15 do
+        i = i + 1
+        out[i] = stats[k]
+    end
+    local mdMin, mdMax, odMin, odMax, mdPos, mdNeg, mdPct = UnitDamage("player")
+    local def, defMod = UnitDefense("player")
+    local regen, regenCasting = GetManaRegen()
+    out[i + 1], out[i + 2], out[i + 3] = apBase, apPos, apNeg
+    out[i + 4], out[i + 5], out[i + 6] = rapBase, rapPos, rapNeg
+    out[i + 7], out[i + 8], out[i + 9], out[i + 10] = mdMin, mdMax, odMin, odMax
+    out[i + 11], out[i + 12], out[i + 13] = mdPos, mdNeg, mdPct
+    out[i + 14], out[i + 15], out[i + 16], out[i + 17], out[i + 18] = rangedMin, rangedMax, rangedPos, rangedNeg, rangedPct
+    out[i + 19], out[i + 20], out[i + 21], out[i + 22] = armBase, armRaw, armPos, armNeg
+    out[i + 23], out[i + 24] = def, defMod
+    out[i + 25], out[i + 26], out[i + 27], out[i + 28] = GetDodgeChance(), GetParryChance(), GetBlockChance(),
+        GetShieldBlock()
+    out[i + 29], out[i + 30], out[i + 31] = GetSpellHitModifier(), GetHitModifier(), GetSpellPenetration()
+    out[i + 32] = exo
+    i = i + 32
+    for school = 1, 6 do
+        local base, total, bonus, minus = UnitResistance("player", school)
+        out[i + 1], out[i + 2], out[i + 3], out[i + 4] = total, base, bonus, minus
+        i = i + 4
+    end
+    out[i + 1], out[i + 2] = regen, regenCasting
+    out[i + 3] = UnitHealthMax("player")
+end
+
+local EMPTY = {}
+
+local function Sparse(tag, fields, readAll)
     local count = #fields
-    local current, base, fresh, parts = {}, {}, {}, {}
-    local lastT, lastIndex
-    local sparse = { names = {} }
-    for i, field in ipairs(fields) do
-        sparse.names[i] = field.name
-    end
+    local parts = {}
+    local current
+    local lastT, lastIndex, lastFrom
+    local sparse = {}
+    local spare
 
-    local function Read(out)
-        for i = 1, count do
-            out[i] = fields[i].read() or 0
+    local function Read()
+        local out = spare or {}
+        spare = nil
+        if readAll then
+            readAll(out)
+            for i = 1, count do
+                if out[i] == nil then
+                    out[i] = 0
+                end
+            end
+        else
+            for i = 1, count do
+                out[i] = fields[i].read() or 0
+            end
         end
+        return out
     end
 
     local function SharedValue(group, first, values, from)
@@ -180,9 +257,8 @@ local function Sparse(tag, fields)
         return value, i
     end
 
-    local function Line(t, values, from)
-        local n = 2
-        parts[1], parts[2] = tag, t
+    local function Line(values, from, by)
+        local n = 0
         local i = 1
         while i <= count do
             local field = fields[i]
@@ -202,40 +278,42 @@ local function Sparse(tag, fields)
                 i = i + 1
             end
         end
-        return concat(parts, ";", 1, n)
-    end
-
-    local function Keep(from, to)
-        for i = 1, count do
-            to[i] = from[i]
+        if by then
+            n = n + 1
+            parts[n] = "by=" .. by
         end
+        return ";" .. concat(parts, ";", 1, n)
     end
 
-    function sparse.Sample(t)
-        Read(fresh)
-        local same = true
-        for i = 1, count do
-            if fresh[i] ~= current[i] then
-                same = false
-                break
+    local function SampleRow(t, values, from, by)
+        if lastT == t and lastIndex and Stream.Replace(lastIndex, tag, Line(values, lastFrom, by)) then return end
+        lastIndex = Timed(t, tag, Line(values, from, by))
+        lastT, lastFrom = t, from
+    end
+
+    function sparse.Sample(t, by)
+        local fresh = Read()
+        local from = current
+        if from then
+            local same = true
+            for i = 1, count do
+                if fresh[i] ~= from[i] then
+                    same = false
+                    break
+                end
+            end
+            if same then
+                spare = fresh
+                return
             end
         end
-        if same then return end
-        if lastT == t and lastIndex and Store.ReplaceLast(lastIndex, Line(t, fresh, base)) then
-            Keep(fresh, current)
-            return
-        end
-        Keep(current, base)
-        lastIndex = Store.Write(Line(t, fresh, current))
-        lastT = t
-        Keep(fresh, current)
+        current = fresh
+        Row(SampleRow, t, fresh, from or EMPTY, by)
     end
 
     function sparse.Reset()
-        for i = 1, count do
-            current[i], base[i] = nil, nil
-        end
-        lastT, lastIndex = nil, nil
+        current = nil
+        lastT, lastIndex, lastFrom = nil, nil, nil
     end
 
     return sparse
@@ -243,196 +321,105 @@ end
 
 Recorder.Sparse = Sparse
 
-local stats = Sparse("T", statFields)
+local sheet = Sparse("T", SHEET, ReadSheet)
 local latency
+local recalc
 
-local function SampleStats(t)
+local function Latency(t)
     local _, _, lag = GetNetStats()
     if lag ~= latency then
         latency = lag
-        Write(format("W;%d;lat;%d", t, lag))
+        Put(t, "W", ";lat;" .. NumberText(lag))
     end
-    stats.Sample(t)
+end
+
+local function SampleStats(t, by, event)
+    Latency(t)
+    sheet.Sample(t, by)
+    if recalc and event then
+        Put(t, "W", ";recalc;" .. recalc.slot .. "," .. event .. "," .. (t - recalc.at))
+        recalc = nil
+    end
 end
 
 local function ResetStats()
-    stats.Reset()
+    sheet.Reset()
     latency = nil
 end
 
-local AURA_WARN_AT = 41
-local AURA_CAP = 160
-local KEY_STEP = 16777216
-local OCC_STEP = 8 * KEY_STEP
-local SOURCE = { [0] = "", "p", "t", "o" }
-local OCCURRENCE = setmetatable({ [0] = "" }, {
-    __index = function(list, k)
-        local text = ";" .. k
-        list[k] = text
-        return text
-    end,
-})
+local dueT, dueEvent
+local due = CreateFrame("Frame")
+local FlushDue
 
-local AURA_FULL = "A;%d;%s;%s;%d;%d;%d;%d;%s%s"
-local AURA_DURATION = "A;%d;%s;%s;%d;%d;%d;;%s%s"
-local AURA_EXPIRY = "A;%d;%s;%s;%d;%d;;%d;%s%s"
-local AURA_BARE = "A;%d;%s;%s;%d;%d;;;%s%s"
-
-local function AuraUnit(token, code, withCaster, harmful)
-    return {
-        token = token, code = code, withCaster = withCaster, harmful = harmful,
-        stacks = {}, expiry = {}, duration = {}, caster = {}, seen = {}, count = 0,
-    }
+local function OnDue()
+    Run(FlushDue, "aura")
 end
 
-local targetHarmful = "HARMFUL"
-local playerAuras = AuraUnit("player", "p", false, "HARMFUL")
-local targetAuras = AuraUnit("target", "t", true, targetHarmful)
-local petAuras = AuraUnit("pet", "e", true, "HARMFUL")
-local scanGen = 0
-local occGen, occN = {}, {}
-local auraCapWarned, aura41Warned = false, false
-
-local function CasterCode(caster)
-    if caster == "player" then
-        return 1
-    elseif caster == "target" then
-        return 2
-    elseif caster == nil then
-        return 0
+local function SheetDue(t, event)
+    if dueT and dueT ~= t then
+        FlushDue()
     end
-    return 3
-end
-
-local function WriteAura(t, u, op, sp, n, d, withDuration, expiry, code, k)
-    if expiry > 0 then
-        local left = Ms(expiry) - t
-        if withDuration then
-            Write(format(AURA_FULL, t, u, op, sp, n, d, left, SOURCE[code], OCCURRENCE[k]))
-        else
-            Write(format(AURA_EXPIRY, t, u, op, sp, n, left, SOURCE[code], OCCURRENCE[k]))
-        end
-    elseif withDuration then
-        Write(format(AURA_DURATION, t, u, op, sp, n, d, SOURCE[code], OCCURRENCE[k]))
-    else
-        Write(format(AURA_BARE, t, u, op, sp, n, SOURCE[code], OCCURRENCE[k]))
+    Latency(t)
+    if not dueT then
+        dueT, dueEvent = t, event
+        ns.Script(due, "OnUpdate", OnDue)
     end
 end
 
-local function ScanFilter(unit, filter, debuff, t)
-    local stacksOf, expiryOf, durationOf = unit.stacks, unit.expiry, unit.duration
-    local casterOf, seen = unit.caster, unit.seen
-    for i = 1, D.AURA_SCAN do
-        local name, _, _, stacks, _, duration, expiration, caster, _, _, spellId = UnitAura(unit.token, i, filter)
-        if not name then break end
-        if i == AURA_WARN_AT and not aura41Warned then
-            aura41Warned = true
-            Write(format("W;%d;aura41;%s", t, unit.code))
-        end
-        spellId = spellId or 0
-        local code = CasterCode(caster)
-        local key0 = spellId + (unit.withCaster and (code * 2 + debuff) or debuff) * KEY_STEP
-        local k = 0
-        if occGen[key0] == scanGen then
-            k = occN[key0] + 1
-        end
-        occGen[key0], occN[key0] = scanGen, k
-        local key = key0 + k * OCC_STEP
-        stacks = stacks or 0
-        expiration = expiration or 0
-        local d = floor((duration or 0) * 1000 + 0.5)
-        local old = stacksOf[key]
-        if not old then
-            if unit.count >= AURA_CAP then
-                if not auraCapWarned then
-                    auraCapWarned = true
-                    Write(format("W;%d;auracap;%s", t, unit.code))
-                end
-            else
-                unit.count = unit.count + 1
-                stacksOf[key], expiryOf[key], durationOf[key] = stacks, expiration, d
-                casterOf[key], seen[key] = code, scanGen
-                ns.CombatLog.NameAura(spellId, name)
-                WriteAura(t, unit.code, "+", spellId, stacks, d, true, expiration, code, k)
-            end
-        else
-            seen[key] = scanGen
-            if expiration ~= expiryOf[key] then
-                local withDuration = d ~= durationOf[key]
-                stacksOf[key], expiryOf[key], durationOf[key], casterOf[key] = stacks, expiration, d, code
-                WriteAura(t, unit.code, "~", spellId, stacks, d, withDuration, expiration, code, k)
-            elseif stacks ~= old then
-                local withDuration = d ~= durationOf[key]
-                stacksOf[key], durationOf[key] = stacks, d
-                WriteAura(t, unit.code, "#", spellId, stacks, d, withDuration, expiration, code, k)
-            end
-        end
+FlushDue = function()
+    local t = dueT
+    if not t then return end
+    dueT = nil
+    due:SetScript("OnUpdate", nil)
+    SampleStats(t, nil, dueEvent)
+end
+
+Recorder.FlushDue = FlushDue
+
+function Recorder.Due()
+    return dueT ~= nil
+end
+
+function Recorder.Equipped(slot, t)
+    if slot >= 16 and slot <= 18 then
+        recalc = { slot = slot, at = t }
     end
 end
-
-local function ScanAuras(unit, t)
-    scanGen = scanGen + 1
-    ScanFilter(unit, "HELPFUL", 0, t)
-    ScanFilter(unit, unit.harmful, 1, t)
-    local stacksOf, casterOf = unit.stacks, unit.caster
-    for key, gen in next, unit.seen do
-        if gen ~= scanGen and stacksOf[key] then
-            stacksOf[key] = false
-            unit.count = unit.count - 1
-            Write(format("A;%d;%s;-;%d;;;;%s%s", t, unit.code, key % KEY_STEP, SOURCE[casterOf[key] or 0],
-                OCCURRENCE[floor(key / OCC_STEP)]))
-        end
-    end
-end
-
-local function ResetAuras(mineOnTarget)
-    targetHarmful = mineOnTarget and "HARMFUL|PLAYER" or "HARMFUL"
-    playerAuras = AuraUnit("player", "p", false, "HARMFUL")
-    targetAuras = AuraUnit("target", "t", true, targetHarmful)
-    petAuras = AuraUnit("pet", "e", true, "HARMFUL")
-    occGen, occN = {}, {}
-    auraCapWarned, aura41Warned = false, false
-end
-
-function Recorder.PetAuras(t)
-    ScanAuras(petAuras, t)
-end
-
-local SUBJECT_CAP = 8
-local SAMPLE_STEP = 0.5
-local SAMPLE_STEP_MS = 500
-local HEALTH_EVERY = 2
 
 local subjects, subjectByGuid = {}, {}
-local sampling = false
-local speed, lastTick
-local ticks, encounterTicks = 0, 0
+local defended = {}
 
+local function NpcDefense(t, guid)
+    if defended[guid] or not subjectByGuid[guid] or UnitGUID("target") ~= guid or UnitIsPlayer("target") then return end
+    defended[guid] = true
+    local base, armor, _, pos, neg = UnitArmor("target")
+    local parts = { guid, base or "", armor or "", pos or "", neg or "" }
+    for school = 0, 6 do
+        local _, total = UnitResistance("target", school)
+        parts[#parts + 1] = total or ""
+    end
+    Put(t, "W", ";npcdef;" .. concat(parts, ","))
+end
+local lastTick
+local ticks, encounterTicks = 0, 0
 local flight = false
+local subjectWarned = false
 
 local function CheckFlight(t)
     local now = UnitOnTaxi ~= nil and UnitOnTaxi("player") ~= nil
     if now == flight then return end
     flight = now
-    Write(format("W;%d;flight;%d", t, now and 1 or 0))
+    Put(t, "W", ";flight;" .. (now and 1 or 0))
 end
 
 local function OnControl()
-    CheckFlight(Now())
-end
-
-local function WriteSpeed(t)
-    local current = floor(GetUnitSpeed("player") * 100 + 0.5) / 100
-    if current ~= speed then
-        speed = current
-        Write(format("P;%d;%s", t, NumberText(current)))
-    end
+    CheckFlight(Abs())
 end
 
 local function Won(subject, t, cue)
     if subject.won or subject.dead then return false end
     subject.won = true
-    Write(format("W;%d;win;%s", t, cue))
+    Put(t, "W", ";win;" .. cue)
     return true
 end
 
@@ -442,14 +429,7 @@ local function SampleHealth(subject, t, final)
     if not unit then return false end
     subject.unit = unit
     local hp, max = UnitHealth(unit), UnitHealthMax(unit)
-    if hp ~= subject.hp or max ~= subject.max then
-        if max ~= subject.max then
-            Write(format("H;%d;%d;%d;%d", t, subject.n, hp, max))
-        else
-            Write(format("H;%d;%d;%d", t, subject.n, hp))
-        end
-        subject.hp, subject.max = hp, max
-    end
+    subject.hp, subject.max = hp, max
     if final or hp <= 0 then return false end
     if not subject.friendly then
         if not subject.boss or not UnitIsFriend("player", unit) then return false end
@@ -464,37 +444,39 @@ local function SampleHealth(subject, t, final)
     return subject.below == true and Won(subject, t, "health")
 end
 
-local function Tick()
-    local t = Now()
+local function Tick(t)
     lastTick = t
     ticks = ticks + 1
     local won = false
-    if ticks % HEALTH_EVERY == 0 then
-        for _, subject in ipairs(subjects) do
-            won = SampleHealth(subject, t) or won
-        end
+    for _, subject in ipairs(subjects) do
+        won = SampleHealth(subject, t) or won
     end
     if Boss.EncounterUnits() > 0 then
         encounterTicks = encounterTicks + 1
     end
-    WriteSpeed(t)
     CheckFlight(t)
     ns.ClassState.Poll(t)
     if won then
-        ns.Session.BossWon(t)
+        ns.Session.BossWon(t - t0ms)
     end
 end
 
-local ticker
-ticker = ns.NewTimer(function()
-    if not sampling then return end
-    Run(Tick, "sample")
-    ticker.Start(SAMPLE_STEP)
-end)
+local function SubjectRow(t, n, guid, name, entry, class, level, hpMax, by)
+    local u = Stream.Unit(guid, name)
+    return Timed(t, "B", ";" .. Hex(n) .. ";" .. u .. ";" .. Hex(entry or 0) .. ";" .. Esc(class) .. ";" ..
+        Hex(level or 0) .. ";" .. Hex(hpMax or 0) .. ";" .. Esc(by or "target"))
+end
 
 local function AddSubject(info, t)
     local known = info and info.guid and subjectByGuid[info.guid]
-    if known or not info or not info.guid or #subjects >= SUBJECT_CAP then return known end
+    if known or not info or not info.guid then return known end
+    if #subjects >= SUBJECT_CAP then
+        if not subjectWarned then
+            subjectWarned = true
+            Put(t, "W", ";subjcap;" .. Esc(info.guid))
+        end
+        return nil
+    end
     local win = D.BOSS_WIN[info.entry or 0]
     local subject = { n = #subjects + 1, guid = info.guid, unit = info.unit, name = info.name, friendly = info.friendly,
         boss = info.by ~= nil and info.by ~= "target" and info.by ~= "dummy", heal = info.friendly and win == "heal",
@@ -502,49 +484,70 @@ local function AddSubject(info, t)
     subjects[subject.n] = subject
     subjectByGuid[info.guid] = subject
     ns.CombatLog.Watch(info.guid, subject.n, subject.heal)
-    Write(format("B;%d;%d;%s;%d;%s;%s;%d;%d;%s", t, subject.n, Escape(info.guid), info.entry or 0, Escape(info.name),
-        Escape(info.class), info.level or 0, info.hpMax or 0, info.by or "target"))
+    ns.Units.Want(info.guid, 2048)
+    ns.Units.Subject(info.guid, t)
+    Row(SubjectRow, t, subject.n, info.guid, info.name, info.entry, info.class, info.level, info.hpMax, info.by)
     SampleHealth(subject, t)
+    NpcDefense(t, info.guid)
     return subject
 end
 
-local function PokeSampler(t)
-    if sampling and not ticker.running and (not lastTick or t - lastTick >= SAMPLE_STEP_MS) then
-        Tick()
+local ownFrame = false
+local prepRest, PrepRest = false, nil
+local pullRest = false
+local StartProbes
+
+local function PullRest(all)
+    local rest = pullRest
+    if rest.step == 1 then
+        rest.step = 2
+        Try("begin", ns.Roster.Pull, rest.t)
+        if not all then
+            rest.frame = Stream.Frame()
+            return
+        end
+    end
+    if rest.step == 2 then
+        rest.step = 3
+        Try("begin", StartProbes, Abs())
+        if not all then
+            rest.frame = Stream.Frame()
+            return
+        end
+    end
+    pullRest = false
+    Try("begin", ns.Cooldowns.Begin, Abs())
+end
+
+local function Poller(t)
+    if prepRest and Stream.Frame() > prepRest then
+        PrepRest()
+    end
+    if not active then return end
+    if pullRest and Stream.Frame() > pullRest.frame then
+        PullRest()
+    end
+    if not lastTick or t - lastTick >= SAMPLE_MS then
+        Tick(t)
+    end
+    if ownFrame then
+        ownFrame = false
+        Latency(t)
     end
 end
 
-local function StartSampling(list)
-    subjects, subjectByGuid = {}, {}
-    speed, lastTick = nil, nil
-    ticks, encounterTicks = 0, 0
-    sampling = true
-    local t = Now()
-    for _, info in ipairs(list) do
-        AddSubject(info, t)
-    end
-    WriteSpeed(t)
-    lastTick = t
-    if ticker.native then
-        ticker.Start(SAMPLE_STEP)
-    end
+function Recorder.OwnEvent()
+    ownFrame = true
 end
 
-local function StopSampling()
-    sampling = false
-    ticker.Stop()
-end
+Stream.OnFrame(Poller)
 
-function Recorder.SubjectDied(guid)
-    local t = Now()
+function Recorder.SubjectDied(guid, t)
     local subject = subjectByGuid[guid]
     if not subject or subject.dead then return end
-    if subject.hp ~= 0 then
-        Write(format("H;%d;%d;0", t, subject.n))
-        subject.hp = 0
-    end
+    subject.hp = 0
     subject.dead = true
-    ns.Session.BossDied(t, guid)
+    ns.Session.BossDied(t - t0ms, guid)
 end
 
 function Recorder.Subjects()
@@ -595,20 +598,19 @@ function Recorder.Below(guid)
     return subject ~= nil and subject.below == true and not subject.won
 end
 
-function Recorder.SubjectHealed(guid)
+function Recorder.SubjectHealed(guid, t)
     local subject = subjectByGuid[guid]
-    local t = Now()
     if subject and Won(subject, t, "heal") then
-        ns.Session.BossWon(t)
+        ns.Session.BossWon(t - t0ms)
     end
 end
 
 local function OnFaction(unit)
     local subject = unit and subjectByGuid[UnitGUID(unit) or ""]
     if not subject or subject.friendly then return end
-    local t = Now()
+    local t = Abs()
     if SampleHealth(subject, t) then
-        ns.Session.BossWon(t)
+        ns.Session.BossWon(t - t0ms)
     end
 end
 
@@ -619,88 +621,26 @@ end
 local frame = CreateFrame("Frame")
 local playerGUID
 local book = { names = {} }
-local unknown, unknownCount = {}, 0
 local runes = false
 local clearCalls, noCleu, cleuAtLastCast, lastCastT = 0, 0, 0, nil
 local fpsSum, fpsCount, fpsMin = 0, 0, nil
-local auraP, auraT, foreign = 0, 0, 0
+local auraP, foreign = 0, 0
 local lastGcdStart, lastGcdDuration = 0, 0
 
-Recorder.FIELDS = {
-    { "N", "t,sp,tg" },
-    { "S", "t,sp,cid,csr,ct,gsr,gd,rb" },
-    { "C", "t,sp,cid,gsr,gd,mana,pw,cp,ru" },
-    { "X", "t,sp,cid,k,cer" },
-    { "Y", "t,sp,k,csr,cer" },
-    { "L", "t,c,sub,sp,r,dst" },
-    { "V", "dc,ev,src,dst,args" },
-    { "T", "t," .. concat(stats.names, ",") },
-    { "K", "t,gsr,gd" },
-    { "A", "t,u,op,sp,n,d,er,src,k" },
-    { "G", "t,guid,entry,level,class,hpMax" },
-    { "I", "t,sp,s10,d10,s13,d13,s14,d14" },
-    { "M", "t,text" },
-    { "D", "id,kind,text" },
-    { "W", "t,code,value" },
-    { "E", "t,where,text" },
-    { "B", "t,n,guid,entry,name,class,level,hpMax,by" },
-    { "H", "t,n,hp,max" },
-    { "P", "t,v" },
-    { "O", "n,src,sp,hits,amount,over,first,last" },
-    { "R", "sp,steps" },
-    { "CH", "t,k,id" },
-}
-
-local CHAT_CAP = 256
-local CHAT_KIND = { CHAT_MSG_MONSTER_YELL = "y", CHAT_MSG_MONSTER_EMOTE = "e", CHAT_MSG_RAID_BOSS_EMOTE = "r" }
-local chatIds, chatCount = {}, 0
-
-local function OnChat(event, text, sender)
-    local kind = CHAT_KIND[event]
-    if not kind or type(text) ~= "string" then return end
-    sender = sender or ""
-    if kind ~= "r" then
-        local known = false
-        for _, subject in ipairs(subjects) do
-            if subject.name == sender then
-                known = true
-                break
-            end
-        end
-        if not known then return end
-    end
-    local key = sender .. ";" .. text
-    local id = chatIds[key]
-    if not id then
-        if chatCount >= CHAT_CAP then return end
-        chatCount = chatCount + 1
-        id = chatCount
-        chatIds[key] = id
-        Write(format("D;%d;c;%s", id, Escape(key)))
-    end
-    Write(format("CH;%d;%s;%d", Now(), kind, id))
-end
-
-local function SpellId(name, rank)
+local function BookId(name, rank)
     if not name then return 0 end
-    rank = rank or ""
     local ranks = book.names[name]
-    local id = ranks and ranks[rank]
-    if id then return id end
-    ranks = unknown[name]
-    id = ranks and ranks[rank]
-    if id then return id end
-    if unknownCount >= UNKNOWN_CAP then return 0 end
-    unknownCount = unknownCount + 1
-    id = -unknownCount
-    if not ranks then
-        ranks = {}
-        unknown[name] = ranks
-    end
-    ranks[rank] = id
-    Write(format("D;%d;s;%s", id, Escape(name .. ";" .. rank)))
-    return id
+    return ranks and ranks[rank or ""]
 end
+
+local function CastLine(t, tag, sp, name, rank, rest, pre)
+    if not sp then
+        sp = name and Stream.SpellName(name, rank) or 0
+    end
+    return Timed(t, tag, (pre or "") .. ";" .. Hex(sp) .. (rest or ""))
+end
+
+Recorder.CastLine = CastLine
 
 local function Gcd(t)
     if not book.gcd then
@@ -708,9 +648,14 @@ local function Gcd(t)
     end
     local start, duration = GetSpellCooldown(book.gcd)
     if start > 0 and duration > 0 then
-        return Ms(start) - t, floor(duration * 1000 + 0.5)
+        return floor(start * 1000 + 0.5) - t, floor(duration * 1000 + 0.5)
     end
     return 0, 0
+end
+
+function Recorder.GcdState()
+    if not book.gcd then return 0, 0 end
+    return GetSpellCooldown(book.gcd)
 end
 
 local function RangeBits()
@@ -744,55 +689,41 @@ local function Resources()
         rune = concat(state)
     end
     if rune then
-        return format(";%s;%s;%s", power or "", combo > 0 and combo or "", rune)
+        return ";" .. (power and Hex(power) or "") .. ";" .. (combo > 0 and Hex(combo) or "") .. ";" .. rune
     elseif combo > 0 then
-        return format(";%s;%d", power or "", combo)
+        return ";" .. (power and Hex(power) or "") .. ";" .. Hex(combo)
     elseif power then
-        return ";" .. power
+        return ";" .. Hex(power)
     end
     return ""
 end
 
-local function WriteItemCooldowns(t, sp)
-    local parts = { format("I;%d;%d", t, sp) }
-    for _, slot in ipairs(ITEM_SLOTS) do
-        local start, duration = GetInventoryItemCooldown("player", slot)
-        parts[#parts + 1] = format("%d;%d", start > 0 and Ms(start) or 0, floor(duration * 1000 + 0.5))
-    end
-    Write(concat(parts, ";"))
-end
-
-Recorder.SpellId = SpellId
-
-function Recorder.ClientMs(ms)
-    return ms - t0ms
+local function Cast(t, tag, name, rank, rest)
+    Row(CastLine, t, tag, BookId(name, rank), name, rank, rest)
 end
 
 local function OnSent(unit, name, rank, target, ...)
-    local t = Now()
+    local t = Abs()
     Probe("args.sent", 4 + select("#", ...))
     ns.Session.CastActivity()
-    local onTarget = target and target ~= "" and target == UnitName("target") and 1 or 0
-    Write(format("N;%d;%d;%d", t, SpellId(name, rank), onTarget))
-    if sampling then
-        WriteSpeed(t)
-    end
-    PokeSampler(t)
+    local onTarget = target and target ~= "" and target == UnitName("target") and "1" or "0"
+    Cast(t, "N", name, rank, ";" .. onTarget)
 end
 
 local function OnStart(unit, name, rank, castID, ...)
-    local t = Now()
+    local t = Abs()
     Probe("args.start", 4 + select("#", ...))
-    local sp = SpellId(name, rank)
     local _, _, _, _, startMs, endMs = UnitCastingInfo("player")
     local csr, ct = 0, 0
     if startMs and endMs then
-        csr, ct = startMs - t0ms - t, endMs - startMs
+        csr, ct = startMs - t, endMs - startMs
     end
     local gsr, gd = Gcd(t)
-    Write(format("S;%d;%d;%d;%d;%d;%d;%d;%d", t, sp, castID or 0, csr, ct, gsr, gd, RangeBits()))
+    Cast(t, "S", name, rank, ";" .. Hex(castID or 0) .. ";" .. Hex(csr) .. ";" .. Hex(ct) .. ";" .. Hex(gsr) .. ";" ..
+        Hex(gd) .. ";" .. Hex(RangeBits()))
     Probe("gcd.first", gd)
-    if sp > 0 and not probes["ct.ref"] then
+    local sp = BookId(name, rank)
+    if sp and not probes["ct.ref"] then
         local _, _, _, _, _, _, castTime = GetSpellInfo(sp)
         Probe("ct.ref", format("%d/%d/%d", sp, castTime or -1, ct))
     end
@@ -800,18 +731,15 @@ local function OnStart(unit, name, rank, castID, ...)
 end
 
 local function OnSucceeded(unit, name, rank, castID, ...)
-    local t = Now()
+    local t = Abs()
     Probe("args.succ", 4 + select("#", ...))
-    local sp = SpellId(name, rank)
     local gsr, gd = Gcd(t)
-    Write(format("C;%d;%d;%d;%d;%d;%d%s", t, sp, castID or 0, gsr, gd, UnitPower("player", 0), Resources()))
-    if sp < 0 then
-        WriteItemCooldowns(t, sp)
-    end
+    Cast(t, "C", name, rank, ";" .. Hex(castID or 0) .. ";" .. Hex(gsr) .. ";" .. Hex(gd) .. ";" ..
+        Hex(UnitPower("player", 0)) .. Resources())
     local seen = ns.CombatLog.Seen()
-    if lastCastT and seen == cleuAtLastCast and t - lastCastT > 1000 then
+    if active and lastCastT and seen == cleuAtLastCast and t - lastCastT > 1000 then
         noCleu = noCleu + 1
-        Write(format("W;%d;nocleu;%d", t, noCleu))
+        Put(t, "W", ";nocleu;" .. noCleu)
     end
     lastCastT, cleuAtLastCast = t, seen
     local fps = GetFramerate()
@@ -820,46 +748,37 @@ local function OnSucceeded(unit, name, rank, castID, ...)
         fpsMin = fps
     end
     SampleStats(t)
-    PokeSampler(t)
 end
 
 local function OnInterrupted(unit, name, rank, castID)
-    Write(format("X;%d;%d;%d;1;0", Now(), SpellId(name, rank), castID or 0))
+    Cast(Abs(), "X", name, rank, ";" .. Hex(castID or 0) .. ";1")
 end
 
 local function OnDelayed(unit, name, rank, castID)
-    local t = Now()
+    local t = Abs()
     local _, _, _, _, _, endMs = UnitCastingInfo("player")
-    Write(format("X;%d;%d;%d;2;%d", t, SpellId(name, rank), castID or 0, endMs and (endMs - t0ms - t) or 0))
+    Cast(t, "X", name, rank, ";" .. Hex(castID or 0) .. ";2" .. (endMs and (";" .. Hex(endMs - t)) or ""))
 end
 
 local function WriteChannel(kind, name, rank)
-    local t = Now()
-    local sp = SpellId(name, rank)
+    local t = Abs()
     local _, _, _, _, startMs, endMs = UnitChannelInfo("player")
     if kind < 3 and startMs and endMs then
-        Write(format("Y;%d;%d;%d;%d;%d", t, sp, kind, startMs - t0ms - t, endMs - t0ms - t))
+        Cast(t, "Y", name, rank, ";" .. kind .. ";" .. Hex(startMs - t) .. ";" .. Hex(endMs - t))
     else
-        Write(format("Y;%d;%d;%d", t, sp, kind))
+        Cast(t, "Y", name, rank, ";" .. kind)
     end
 end
 
-local function OnAura(unit)
-    local t = Now()
-    if unit == "player" then
-        Cache.Changed()
-        auraP = auraP + 1
-        ScanAuras(playerAuras, t)
-        SampleStats(t)
-    else
-        auraT = auraT + 1
-        ScanAuras(targetAuras, t)
-    end
+function Recorder.PlayerAura(t)
+    Cache.Changed("UNIT_AURA")
+    auraP = auraP + 1
+    SheetDue(t, "UNIT_AURA")
 end
 
-local function OnStats()
-    Cache.Changed()
-    SampleStats(Now())
+local function OnStats(event)
+    Cache.Changed(event)
+    SheetDue(Abs(), event)
 end
 
 local function OnCooldown()
@@ -868,26 +787,37 @@ local function OnCooldown()
     if start == lastGcdStart and duration == lastGcdDuration then return end
     lastGcdStart, lastGcdDuration = start, duration
     if start > 0 and duration > 0 then
-        local t = Now()
-        Write(format("K;%d;%d;%d", t, Ms(start) - t, floor(duration * 1000 + 0.5)))
+        local t = Abs()
+        Put(t, "K", ";" .. Hex(floor(start * 1000 + 0.5) - t) .. ";" .. Hex(floor(duration * 1000 + 0.5)))
     end
 end
 
+local function TargetRow(t, guid, name, entry, level, class, hpMax)
+    if not guid then
+        return Timed(t, "G", "")
+    end
+    local u = guid == playerGUID and "p" or Stream.Unit(guid, name)
+    return Timed(t, "G", ";" .. u .. ";" .. Hex(entry or 0) .. ";" .. Hex(level or 0) .. ";" .. Esc(class) .. ";" ..
+        Hex(hpMax or 0))
+end
+
 local function OnTargetChanged()
-    local t = Now()
+    local t = Abs()
     local guid = UnitGUID("target")
-    targetAuras = AuraUnit("target", "t", true, targetHarmful)
     ns.CombatLog.SetTarget(guid)
     if guid then
         local info = Target.Info()
-        Write(format("G;%d;%s;%d;%d;%s;%d", t, guid, info.entry or 0, info.level or 0, Escape(info.class),
-            info.hpMax or 0))
-        ScanAuras(targetAuras, t)
+        Row(TargetRow, t, guid, info.name, info.entry, info.level, info.class, info.hpMax)
     else
-        Write(format("G;%d;;0;0;;0", t))
+        Row(TargetRow, t)
     end
     ns.ClassState.TargetChanged(t)
-    ns.Session.TargetChanged(guid)
+    if active then
+        if guid then
+            NpcDefense(t, guid)
+        end
+        ns.Session.TargetChanged(guid)
+    end
 end
 
 local UNIT_HANDLERS = {
@@ -905,16 +835,10 @@ local UNIT_HANDLERS = {
     UNIT_SPELLCAST_CHANNEL_STOP = function(unit, name, rank)
         WriteChannel(3, name, rank)
     end,
-    UNIT_AURA = OnAura,
-    UNIT_STATS = OnStats,
-    UNIT_ATTACK_POWER = OnStats,
-    UNIT_RANGED_ATTACK_POWER = OnStats,
-    UNIT_ATTACK_SPEED = OnStats,
-    UNIT_RANGEDDAMAGE = OnStats,
-    UNIT_MAXMANA = OnStats,
-    UNIT_RESISTANCES = OnStats,
 }
-
+local CD_CAST = { UNIT_SPELLCAST_SENT = true, UNIT_SPELLCAST_START = true, UNIT_SPELLCAST_SUCCEEDED = true,
+    UNIT_SPELLCAST_CHANNEL_START = true }
+local STAT_HANDLER = {}
 local EVENT_HANDLERS = {
     PLAYER_TARGET_CHANGED = OnTargetChanged,
     COMBAT_RATING_UPDATE = OnStats,
@@ -925,11 +849,6 @@ local EVENT_HANDLERS = {
     PLAYER_CONTROL_LOST = OnControl,
     PLAYER_CONTROL_GAINED = OnControl,
 }
-for event in pairs(CHAT_KIND) do
-    EVENT_HANDLERS[event] = function(text, sender)
-        OnChat(event, text, sender)
-    end
-end
 
 local CAST_EVENTS = {
     "UNIT_SPELLCAST_SENT", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_SUCCEEDED", "UNIT_SPELLCAST_INTERRUPTED",
@@ -938,43 +857,71 @@ local CAST_EVENTS = {
 }
 local STAT_EVENTS = {
     "UNIT_STATS", "UNIT_ATTACK_POWER", "UNIT_RANGED_ATTACK_POWER", "UNIT_ATTACK_SPEED", "UNIT_RANGEDDAMAGE",
-    "UNIT_MAXMANA", "UNIT_RESISTANCES",
+    "UNIT_MAXMANA", "UNIT_RESISTANCES", "UNIT_DAMAGE", "UNIT_MAXHEALTH", "UNIT_DEFENSE",
 }
+for _, event in ipairs(STAT_EVENTS) do
+    STAT_HANDLER[event] = true
+end
 local PLAYER_EVENTS = {
     "PLAYER_TARGET_CHANGED", "COMBAT_RATING_UPDATE", "PLAYER_DAMAGE_DONE_MODS", "UPDATE_SHAPESHIFT_FORM",
-    "SPELL_UPDATE_COOLDOWN", "PLAYER_CONTROL_LOST", "PLAYER_CONTROL_GAINED",
+    "SPELL_UPDATE_COOLDOWN", "PLAYER_CONTROL_LOST", "PLAYER_CONTROL_GAINED", "UNIT_FACTION",
 }
 
-frame:SetScript("OnEvent", function(self, event, unit, ...)
+ns.OnEvent(frame, function(self, event, unit, ...)
+    if STAT_HANDLER[event] then
+        if unit ~= "player" then return end
+        if live then
+            Run(OnStats, event, event)
+        end
+        return
+    end
     local handler = UNIT_HANDLERS[event]
     if not handler then
-        if active then
+        if live then
             Run(EVENT_HANDLERS[event], event, unit, ...)
         end
         return
     end
-    if unit ~= "player" and (unit ~= "target" or event ~= "UNIT_AURA") then
+    if unit ~= "player" then
         foreign = foreign + 1
         return
     end
     if not active then
         ns.Session.ArmedCast(event, unit, ...)
-        if not active then return end
     end
-    Run(handler, event, unit, ...)
+    if live then
+        if CD_CAST[event] then
+            ns.Cooldowns.Cast((...))
+        end
+        FlushDue()
+        Run(handler, event, unit, ...)
+    end
 end)
 
 local function RegisterUnit(event, ...)
     ns.RegisterUnit(frame, event, ...)
 end
 
+local function Listen()
+    for _, event in ipairs(CAST_EVENTS) do
+        RegisterUnit(event, "player")
+    end
+    for _, event in ipairs(STAT_EVENTS) do
+        pcall(RegisterUnit, event, "player")
+    end
+    for _, event in ipairs(PLAYER_EVENTS) do
+        frame:RegisterEvent(event)
+    end
+end
+
 function Recorder.Arm()
+    if live then return end
     RegisterUnit("UNIT_SPELLCAST_SENT", "player")
     RegisterUnit("UNIT_SPELLCAST_START", "player")
 end
 
 function Recorder.Disarm()
-    if not active then
+    if not live then
         frame:UnregisterAllEvents()
     end
 end
@@ -983,8 +930,16 @@ function Recorder.SetBook(info)
     book = info or { names = {} }
 end
 
+function Recorder.Book()
+    return book
+end
+
 function Recorder.Active()
     return active
+end
+
+function Recorder.Live()
+    return live
 end
 
 function Recorder.AddCpu(where, spent)
@@ -993,106 +948,322 @@ function Recorder.AddCpu(where, spent)
     end
 end
 
+local function InitialState(t, links)
+    ResetStats()
+    ownFrame = false
+    Try("begin", ns.Units.Begin, t)
+    Jobs.Yield()
+    Try("begin", SampleStats, t, "b")
+    flight = false
+    Try("begin", CheckFlight, t)
+    lastGcdStart, lastGcdDuration = 0, 0
+    Try("begin", OnCooldown)
+    Try("begin", ns.ClassState.Begin, t, links)
+    Try("begin", ns.Pet.Begin, t)
+end
+
+Stream.OnReset(function(t)
+    FlushDue()
+    if live and not active then
+        ResetStats()
+        SampleStats(t, "b")
+        flight = false
+        CheckFlight(t)
+        lastGcdStart, lastGcdDuration = 0, 0
+        OnCooldown()
+        ns.ClassState.Begin(t)
+        ns.Pet.Begin(t)
+    end
+end)
+
+PrepRest = function()
+    prepRest = false
+    if not live or active then return end
+    local t = Abs()
+    Try("prep", ns.ClassState.Begin, t)
+    Try("prep", ns.Pet.Begin, t)
+end
+
+function Recorder.Prep(on)
+    FlushDue()
+    if on then
+        if live then return end
+        live = true
+        playerGUID = UnitGUID("player")
+        Stream.StartRing()
+        ns.CombatLog.Listen(true)
+        Listen()
+        local t = Abs()
+        ResetStats()
+        Try("prep", ns.Units.Live, true)
+        Try("prep", SampleStats, t, "b")
+        Try("prep", ns.Roster.Kick)
+        Try("prep", MeasureApi)
+        prepRest = Stream.Frame() + 1
+    else
+        prepRest = false
+        if not live or active then return end
+        live = false
+        Stream.StopRing()
+        ns.CombatLog.Listen(false)
+        ns.Units.Live(false)
+        ns.ClassState.Stop()
+        ns.Pet.Stop()
+        frame:UnregisterAllEvents()
+    end
+end
+
+function Recorder.Prepping()
+    return live and not active
+end
+
+local function ZodiacRaw()
+    local ids = {}
+    for i = 1, D.AURA_SCAN do
+        local name, _, _, _, _, _, _, _, _, _, spellId = UnitAura("player", i, ZODIAC_RAW)
+        if not name then break end
+        ids[#ids + 1] = spellId or 0
+    end
+    return #ids > 0 and concat(ids, ",") or "0"
+end
+
+StartProbes = function(t)
+    if firstPart then
+        firstPart = false
+        Put(t, "W", ";load;" .. (Store.loadProbe or ""))
+    end
+    if Store.capDropped then
+        Store.capDropped = false
+        Put(t, "W", ";capdrop;" .. floor((Store.liveKB0 or 0) + 0.5))
+    end
+    local found = {}
+    for _, filter in ipairs({ "HELPFUL", "HARMFUL" }) do
+        for i = 1, D.AURA_SCAN do
+            local name, _, _, _, _, _, _, _, _, _, spellId = UnitAura("player", i, filter)
+            if not name then break end
+            for _, id in ipairs(PROBE_50172) do
+                if spellId == id then
+                    found[#found + 1] = id .. ":" .. (filter == "HELPFUL" and "b" or "h")
+                end
+            end
+        end
+    end
+    Put(t, "W", ";p50172;" .. (#found > 0 and concat(found, ",") or "0"))
+    Probe("keep.31821", 1)
+    for _, name in ipairs(CVARS) do
+        local ok, value = pcall(GetCVar, name)
+        Put(t, "W", ";cvar;" .. Esc(name .. "=" .. ((ok and value) and tostring(value) or "")))
+    end
+    local unit = C_Unit
+    if unit and unit.GetZodiacByDebuff and unit.GetZodiacByDebuff("player") == nil then
+        Put(t, "W", ";zodraw;" .. ZodiacRaw())
+    end
+end
+
+local function ClockStep()
+    local first = debugprofilestop()
+    local changed
+    for _ = 1, CLOCK_READS do
+        local now = debugprofilestop()
+        if now ~= first then
+            if changed then return (now - changed) * 1000 end
+            changed, first = now, now
+        end
+    end
+    return nil
+end
+
+local function ApiRound()
+    local run = apiRun
+    if apiCost or not run or not live then return end
+    if ns.InCombat() then
+        apiTimer.Start(1)
+        return
+    end
+    local out = {}
+    local start = debugprofilestop()
+    for _ = 1, APICOST_N do
+        ReadSheet(out)
+    end
+    run.sheet = run.sheet + debugprofilestop() - start
+    local unit = UnitGUID("target") and "target" or "player"
+    run.unit = run.unit or unit
+    start = debugprofilestop()
+    for _ = 1, APICOST_N do
+        for _, filter in ipairs({ "HELPFUL", "HARMFUL" }) do
+            for i = 1, D.AURA_SCAN do
+                if not UnitAura(unit, i, filter) then break end
+                run.auras = run.auras + 1
+            end
+        end
+    end
+    run.scan = run.scan + debugprofilestop() - start
+    run.rounds = run.rounds + 1
+    if run.rounds < APICOST_ROUNDS then
+        apiTimer.Start(APICOST_GAP)
+        return
+    end
+    local n = APICOST_N * run.rounds
+    local step = ClockStep()
+    apiCost = format("%.1f,%.1f,%d,%s,%d,%s", run.sheet * 1000 / n, run.scan * 1000 / n, n,
+        step and format("%.1f", step) or "c", floor(run.auras / n + 0.5), run.unit)
+    apiRun = nil
+end
+
+apiTimer = ns.NewTimer(function()
+    Try("prep", ApiRound)
+end)
+
+MeasureApi = function()
+    if apiCost then return end
+    apiRun = apiRun or { sheet = 0, scan = 0, auras = 0, rounds = 0 }
+    if not apiTimer.running then
+        apiTimer.Start(APICOST_GAP)
+    end
+end
+
+local function ApiCost(t)
+    if apiCost then
+        Put(t, "W", ";apicost;" .. apiCost)
+    end
+end
+
 function Recorder.Begin(mode, list, links)
+    if prepRest then
+        PrepRest()
+    end
+    FlushDue()
     playerGUID = UnitGUID("player")
     t0 = GetTime()
     t0ms = floor(t0 * 1000 + 0.5)
     probes = {}
     errors, errorCount, errorKinds = {}, 0, 0
     cpuMs, cpuMax, cpuBy = 0, 0, {}
+    cpuMaxBy, cpuMaxT, cpuMaxFrame = nil, nil, nil
     local _, class = UnitClass("player")
     runes = class == "DEATHKNIGHT"
-    unknown, unknownCount = {}, 0
     clearCalls, noCleu, cleuAtLastCast, lastCastT = 0, 0, 0, nil
     fpsSum, fpsCount, fpsMin = 0, 0, nil
-    auraP, auraT, foreign = 0, 0, 0
-    lastGcdStart, lastGcdDuration = 0, 0
-    ResetStats()
-    ResetAuras(mode == "boss")
-    active = true
+    auraP, foreign = 0, 0
+    subjects, subjectByGuid = {}, {}
+    defended = {}
+    subjectWarned = false
+    lastTick, ticks, encounterTicks = nil, 0, 0
+    recalc = nil
 
-    Write(ns.SyncLine("start", nil, t0))
-    for _, row in ipairs(Recorder.FIELDS) do
-        Write(KV("FIELDS", "type", row[1], "names", row[2]))
+    Store.Write(ns.SyncLine("start", nil, t0))
+    local wasLive = live
+    live = true
+    active = true
+    Stream.Begin(t0ms)
+    ns.CombatLog.Begin(playerGUID, UnitGUID("target"))
+    if not wasLive then
+        ns.CombatLog.Listen(true)
+        Listen()
     end
-    ns.CombatLog.Begin(playerGUID, UnitGUID("target"), mode ~= "boss")
-    local t = Now()
-    Try("begin", ScanAuras, playerAuras, t)
-    Try("begin", ScanAuras, targetAuras, t)
-    Try("begin", SampleStats, t)
-    flight = false
-    Try("begin", CheckFlight, t)
-    Try("begin", OnCooldown)
-    Try("begin", ns.ClassState.Begin, t, links)
-    Try("begin", ns.Pet.Begin, t)
-    for _, event in ipairs(CAST_EVENTS) do
-        RegisterUnit(event, "player")
+    local t = Abs()
+    Try("begin", ApiCost, t)
+    InitialState(t, links)
+    Jobs.Yield()
+    pullRest = { frame = Stream.Frame() + 1, t = t, step = 1 }
+    ns.Roster.Begin()
+    for _, info in ipairs(list or {}) do
+        AddSubject(info, t)
     end
-    for _, event in ipairs(STAT_EVENTS) do
-        RegisterUnit(event, "player")
-    end
-    RegisterUnit("UNIT_AURA", "player", "target")
-    for _, event in ipairs(PLAYER_EVENTS) do
-        frame:RegisterEvent(event)
-    end
-    chatIds, chatCount = {}, 0
-    if mode == "boss" then
-        for event in pairs(CHAT_KIND) do
-            frame:RegisterEvent(event)
-        end
-        frame:RegisterEvent("UNIT_FACTION")
-    end
-    StartSampling(list or {})
+    lastTick = t
     return t0
 end
 
 function Recorder.AddSubject(info)
     if active then
-        return AddSubject(info, Now())
+        return AddSubject(info, info and info.t or Abs())
+    end
+end
+
+function Recorder.Pull()
+    if active then
+        ns.Roster.Pull(Abs())
     end
 end
 
 function Recorder.Throttle()
-    frame:UnregisterEvent("UNIT_AURA")
-    for _, event in ipairs(STAT_EVENTS) do
-        frame:UnregisterEvent(event)
+    if pullRest then
+        PullRest(true)
     end
-    for _, event in ipairs(PLAYER_EVENTS) do
-        if event ~= "PLAYER_TARGET_CHANGED" then
-            frame:UnregisterEvent(event)
-        end
-    end
+    FlushDue()
+    ns.Cooldowns.Stop()
+    frame:UnregisterAllEvents()
     ns.CombatLog.Pause()
     ns.ClassState.Stop()
     ns.Pet.Stop()
-    StopSampling()
+    ns.Units.Live(false)
 end
 
-function Recorder.End()
-    if not active then return nil end
-    local t = Now()
-    if sampling then
-        for _, subject in ipairs(subjects) do
-            SampleHealth(subject, t, true)
-        end
-        WriteSpeed(t)
+local function EndProbes(t)
+    local units = ns.Units.Counters()
+    local counters = Stream.Counters()
+    if counters.syncSum > 0 then
+        Put(t, "W", ";ringsync;" .. counters.syncSum)
+        counters.syncSum = 0
     end
-    StopSampling()
+    Put(t, "W", ";insp;" .. ns.Roster.Counters())
+    Put(t, "W", ";faraura;" .. units.far .. "," .. units.farAura)
+    local copyUs = counters.copyN > 0 and counters.copyMs * 1000 / counters.copyN or 0
+    local encUs = counters.encN > 0 and counters.encMs * 1000 / counters.encN or 0
+    Put(t, "W", ";p9;" .. format("%.2f,%.2f,,%d,%d,%d,%s", copyUs, encUs, counters.encN, counters.copyN,
+        counters.copyZero, counters.copyMin and format("%.1f", counters.copyMin * 1000) or ""))
+    Put(t, "W", ";hfreq;" .. units.allyHealth .. "," .. units.enemyPolls .. "," .. units.enemyChanges .. "," ..
+        (Abs() - units.startMs))
+    Put(t, "W", ";uflags;" .. units.flagsPlayer .. "," .. units.flagsBoss .. "," .. units.defense)
+    Put(t, "W", ";vis;" .. units.visDeath .. "," .. units.visHealth)
+end
+
+function Recorder.End(keepLive)
+    if not active then return nil end
+    if pullRest then
+        PullRest(true)
+    end
+    FlushDue()
+    local t = Abs()
+    for _, subject in ipairs(subjects) do
+        SampleHealth(subject, t, true)
+    end
+    Try("end", EndProbes, t)
+    local stream = Stream.End()
+    ns.Cooldowns.Stop()
     active = false
-    frame:UnregisterAllEvents()
+    ns.Units.End()
     local class = ns.ClassState.Stop()
     local pet = ns.Pet.Stop()
     local cleu = ns.CombatLog.End()
+    live = false
+    frame:UnregisterAllEvents()
+    ns.CombatLog.Listen(false)
+    ns.Units.Live(false)
     local parts = {}
     for where, ms in pairs(cpuBy) do
         parts[#parts + 1] = format("%s:%.3f", where, ms)
     end
     table.sort(parts)
     return {
-        t = t,
+        t = t - t0ms,
         cpuMs = cpuMs,
         cpuMaxMs = cpuMax,
         cpuBy = concat(parts, ","),
+        cpuMaxBy = cpuMaxBy,
+        cpuMaxT = cpuMaxT,
+        cpuMaxFrame = cpuMaxFrame,
+        frames = stream.frames,
+        evMaxFrame = stream.evMaxFrame,
+        ringMax = stream.ringMax,
+        ringSync = stream.ringSync,
+        encMs = stream.encMs,
+        encMaxMs = stream.encMaxMs,
+        dx = stream.dx,
+        ctx = stream.ctx,
+        units = stream.units,
+        spells = stream.spells,
+        preRows = stream.preRows,
         fpsAvg = fpsCount > 0 and fpsSum / fpsCount or nil,
         fpsMin = fpsMin,
         noCleu = noCleu,
@@ -1100,19 +1271,16 @@ function Recorder.End()
         succCast = cleu.succCast,
         cleuEvents = cleu.seen,
         errors = errorCount,
-        cleu0 = cleu.cleu0,
         auraP = auraP,
-        auraT = auraT,
         foreign = foreign,
         subjects = #subjects,
         ticks = ticks,
         encounterTicks = encounterTicks,
-        others = cleu.others,
         ownDamage = cleu.ownDamage,
         ladderDamage = cleu.ladderDamage,
         gameDamage = cleu.gameDamage,
-        firstHit = cleu.firstHit,
-        targetDied = cleu.targetDied,
+        firstHit = cleu.firstHit and (cleu.firstHit - t0ms) or nil,
+        targetDied = cleu.targetDied and (cleu.targetDied - t0ms) or nil,
         power = class.power,
         powerUnit = class.powerUnit,
         petEvents = pet.events,
@@ -1122,9 +1290,5 @@ end
 function Recorder.OnClear()
     if not active then return end
     clearCalls = clearCalls + 1
-    Write(format("W;%d;clear;%d", Now(), clearCalls))
-end
-
-function Recorder.Warn(code, value)
-    Store.Force(format("W;%d;%s;%s", Now(), code, Escape(value)))
+    Put(Abs(), "W", ";clear;" .. clearCalls)
 end

@@ -3,50 +3,26 @@ local _, ns = ...
 local CombatLog = {}
 ns.CombatLog = CombatLog
 
-local Store, Recorder = ns.Store, ns.Recorder
-local Escape, NumberText = ns.Escape, ns.NumberText
+local Stream, Recorder, Units, Roster = ns.Stream, ns.Recorder, ns.Units, ns.Roster
 
-local Write, Run, Probe, Now = Store.Write, Recorder.Run, Recorder.Probe, Recorder.Now
-local format, find, floor = string.format, string.find, math.floor
-local select, tonumber, tostring, type = select, tonumber, tostring, type
-local concat = table.concat
+local Run, Probe, OwnEvent, Fail = Recorder.Run, Recorder.Probe, Recorder.OwnEvent, Recorder.Fail
+local Cleu = Stream.Cleu
+local find, floor = string.find, math.floor
+local select, tonumber, type, pcall, debugprofilestop = select, tonumber, type, pcall, debugprofilestop
+local Now, Mark = Stream.Now, Stream.Mark
 
 local NIL_GUID = "0x0000000000000000"
 local HOSTILE = 64
 local TYPE_PLAYER = 1024
 local CONTROL_PLAYER = 256
-local UNIT_CAP = 512
-local SPELL_CAP = 1024
-local REASON_CAP = 64
-local OTHER_CAP = 256
-local AURA_NAME_CAP = 512
-local REPEAT_CAP = 255
+local SAMPLE_EVERY = 64
+local AURA_MASTERY = 31821
 
-local CAST = { SPELL_CAST_START = 1, SPELL_CAST_SUCCESS = 2, SPELL_CAST_FAILED = 3 }
-
-local AURA = {
-    SPELL_AURA_APPLIED = true, SPELL_AURA_REMOVED = true, SPELL_AURA_APPLIED_DOSE = true,
-    SPELL_AURA_REMOVED_DOSE = true, SPELL_AURA_BROKEN = true, SPELL_AURA_BROKEN_SPELL = true,
-}
-
-local TO_PLAYER = { SPELL_AURA_REFRESH = true, SPELL_ENERGIZE = true, SPELL_PERIODIC_ENERGIZE = true, UNIT_DIED = true,
-    SPELL_RESURRECT = true }
-local TO_TARGET = { UNIT_DIED = true, UNIT_DESTROYED = true }
 local DEATH = { UNIT_DIED = true, UNIT_DESTROYED = true }
+local KILL = { UNIT_DIED = true, UNIT_DESTROYED = true, PARTY_KILL = true, SPELL_INSTAKILL = true }
 local HEAL = { SPELL_HEAL = true, SPELL_PERIODIC_HEAL = true }
-for event in pairs(AURA) do
-    TO_PLAYER[event] = true
-    TO_TARGET[event] = true
-end
-
-local SPELL_EVENT = setmetatable({}, {
-    __index = function(list, event)
-        local spelled = find(event, "^SPELL_") ~= nil or find(event, "^RANGE_") ~= nil
-            or find(event, "^DAMAGE_SHIELD") ~= nil or find(event, "^DAMAGE_SPLIT") ~= nil
-        list[event] = spelled
-        return spelled
-    end,
-})
+local CAST = { SPELL_CAST_START = 1, SPELL_CAST_SUCCESS = 2 }
+local SPELL_EVENT = Stream.SPELL_EVENT
 
 local DAMAGE = setmetatable({}, {
     __index = function(list, event)
@@ -57,194 +33,74 @@ local DAMAGE = setmetatable({}, {
     end,
 })
 
-local HURT = setmetatable({}, {
+local AURA = setmetatable({}, {
     __index = function(list, event)
-        local hurt = DAMAGE[event] or find(event, "_MISSED$") ~= nil
-        list[event] = hurt
-        return hurt
+        local aura = find(event, "^SPELL_AURA_") ~= nil
+        list[event] = aura
+        return aura
     end,
 })
 
-local ESCAPED = setmetatable({}, {
-    __index = function(list, text)
-        local escaped = Escape(text)
-        list[text] = escaped
-        return escaped
+local KIND = setmetatable({}, {
+    __index = function(list, flags)
+        local kind = 0
+        if flags % 2 == 1 then
+            kind = 1
+        elseif floor(flags / 2048) % 2 == 1 and floor(flags / 256) % 2 == 0 then
+            kind = floor(flags / 16) % 2 == 1 and 3 or 2
+        end
+        list[flags] = kind
+        return kind
     end,
 })
+
+local function Keep(event, srcGUID, srcFlags, dstGUID, dstFlags, a9, a10, a11, a13)
+    local s, d = KIND[srcFlags or 0], KIND[dstFlags or 0]
+    if s == 1 then return true end
+    if d == 1 then return not HEAL[event] end
+    if d >= 2 then
+        if d == 3 or AURA[event] or KILL[event] then return true end
+        if DAMAGE[event] then
+            local over
+            if SPELL_EVENT[event] then
+                over = a13
+            elseif type(a9) == "string" then
+                over = a11
+            else
+                over = a10
+            end
+            if (tonumber(over) or 0) > 0 then return true end
+        end
+    end
+    if s >= 2 and srcGUID == dstGUID then return true end
+    if a9 == AURA_MASTERY and (event == "SPELL_CAST_SUCCESS" or AURA[event]) and (srcFlags or 0) % 8 ~= 0 then return true end
+    return event == "SPELL_CAST_SUCCESS" and (a9 == 63644 or a9 == 63645)
+end
 
 local frame = CreateFrame("Frame")
 local playerGuid, targetGuid
 local watched = {}
 local healing = {}
-local aggregate, others, otherIndex
 local ownDamage, ladderDamage, gameDamage = 0, 0, 0
 local blowGame, blowLadder = {}, {}
 local firstHit, targetDied, guardians = nil, nil, {}
-local cleu0
-local units, unitCount
-local events, eventCount
-local spells, spellCount
-local reasons, reasonCount
-local auraNames, auraNameCount
-local repeats
-local seen, succCast, lastStart
-local lastRecord
-local msSeen, msFraction
+local seen, succCast, lastStart = 0, 0, nil
+local msSeen, msFraction = 0, false
 local members, checked
+local recording = false
 local paused = false
-local fields = {}
-local Account
+local sampleN = 0
 
-local function Encode(value)
-    local kind = type(value)
-    if kind == "number" then
-        return tostring(value)
-    elseif kind == "string" then
-        return ESCAPED[value]
-    elseif value == true then
-        return "1"
-    end
-    return ""
-end
-
-local function UnitId(guid, name, flags)
-    if guid == nil or guid == NIL_GUID then return "" end
-    local id = units[guid]
-    if id then return id end
-    if unitCount >= UNIT_CAP then return guid end
-    unitCount = unitCount + 1
-    id = tostring(unitCount)
-    units[guid] = id
-    Write(format("D;%d;u;%s", unitCount, Escape(guid .. ";" .. (name or "") .. ";" .. NumberText(flags or 0))))
-    return id
-end
-
-local function EventId(event)
-    local id = events[event]
-    if id then return id end
-    eventCount = eventCount + 1
-    id = tostring(eventCount)
-    events[event] = id
-    Write(format("D;%d;e;%s", eventCount, Escape(event)))
-    return id
-end
-
-local function SpellId(id, name, school)
-    if type(id) ~= "number" then return Encode(id) end
-    local text = spells[id]
-    if text then return text end
-    text = tostring(id)
-    if spellCount < SPELL_CAP then
-        spellCount = spellCount + 1
-        spells[id] = text
-        Write(format("D;%s;n;%s", text, Escape((name or "") .. ";" .. NumberText(school or 0))))
-    end
-    return text
-end
-
-local function ReasonId(text)
-    if not text then return 0 end
-    local id = reasons[text]
-    if id then return id end
-    if reasonCount >= REASON_CAP then return 0 end
-    reasonCount = reasonCount + 1
-    reasons[text] = reasonCount
-    Write(format("D;%d;r;%s", reasonCount, Escape(text)))
-    return reasonCount
-end
-
-local function FlushRepeat(sp)
-    local run = repeats[sp]
-    if not run then return end
-    repeats[sp] = nil
-    if run.n > 0 then
-        Write(format("R;%s;%s", sp, concat(run.steps, ",", 1, run.n)))
-    end
-end
-
-local function Stamp(timestamp)
-    if not cleu0 then
-        cleu0 = timestamp
-        Store.Force(ns.SyncLine("cleu0", timestamp))
-        Probe("cleu.minusTime", format("%.3f", timestamp - time()))
-    end
-    if msSeen < 10 then
-        msSeen = msSeen + 1
-        if timestamp ~= floor(timestamp) then
-            msFraction = true
-        end
-        if msSeen == 10 or msFraction then
-            Probe("cleu.ms", msFraction and 1 or 0)
-        end
-    end
-    return floor((timestamp - cleu0) * 1000 + 0.5)
-end
-
-local function RecordCast(timestamp, code, dstGUID, dstName, dstFlags, spellId, spellName, school, reason)
-    local t = Now()
-    local c = Stamp(timestamp)
-    local r = 0
-    if code == 3 then
-        r = ReasonId(reason)
-    elseif code == 1 then
-        lastStart = spellId
-    elseif spellId == lastStart then
-        succCast = succCast + 1
-    end
-    local target = UnitId(dstGUID, dstName, dstFlags)
-    local sp = SpellId(spellId, spellName, school)
-    local run = repeats[sp]
-    if code == 3 and run and run.r == r and run.target == target and run.n < REPEAT_CAP then
-        local dt, dc = t - run.t, c - run.c
-        run.n = run.n + 1
-        run.steps[run.n] = dc == dt and tostring(dt) or (dt .. ":" .. dc)
-        run.t, run.c = t, c
-        return
-    end
-    FlushRepeat(sp)
-    if target == "" then
-        Write(format("L;%d;%d;%d;%s;%d", t, c, code, sp, r))
-    else
-        Write(format("L;%d;%d;%d;%s;%d;%s", t, c, code, sp, r, target))
-    end
-    if code == 3 then
-        repeats[sp] = { r = r, target = target, t = t, c = c, n = 0, steps = {} }
-    end
-end
-
-local function RecordEvent(timestamp, event, srcGUID, srcName, srcFlags, dstGUID, dstName, dstFlags, ...)
-    local c = Stamp(timestamp)
-    fields[1] = "V"
-    fields[2] = c - lastRecord
-    lastRecord = c
-    fields[3] = EventId(event)
-    fields[4] = UnitId(srcGUID, srcName, srcFlags)
-    fields[5] = UnitId(dstGUID, dstName, dstFlags)
-    local n, from = 5, 1
-    if SPELL_EVENT[event] then
-        local spellId, spellName, school = ...
-        n, from = 6, 4
-        fields[6] = SpellId(spellId, spellName, school)
-    end
-    local last = n
-    for i = from, select("#", ...) do
-        local text = Encode((select(i, ...)))
-        n = n + 1
-        fields[n] = text
-        if text ~= "" then
-            last = n
-        end
-    end
-    Write(concat(fields, ";", 1, last))
-    Account(event, srcGUID, srcFlags, dstGUID, dstFlags, ...)
-end
-
-Account = function(event, srcGUID, srcFlags, dstGUID, dstFlags, ...)
+local function Account(event, srcGUID, srcFlags, dstGUID, dstFlags, a1, a2, a3, a4, a5)
     if DAMAGE[event] then
-        local from = SPELL_EVENT[event] and 4 or 1
-        local amount = tonumber((select(from, ...))) or 0
-        local overkill = tonumber((select(from + 1, ...))) or 0
+        local amount, overkill
+        if SPELL_EVENT[event] then
+            amount, overkill = a4, a5
+        else
+            amount, overkill = a1, a2
+        end
+        amount = tonumber(amount) or 0
+        overkill = tonumber(overkill) or 0
         if overkill < 0 then
             overkill = 0
         end
@@ -266,143 +122,168 @@ Account = function(event, srcGUID, srcFlags, dstGUID, dstFlags, ...)
     end
 end
 
-local function AddOther(timestamp, event, srcGUID, srcName, srcFlags, dstGUID, dstName, dstFlags, ...)
-    local spellId, spellName, school, amount, overkill
-    if SPELL_EVENT[event] then
-        spellId, spellName, school, amount, overkill = ...
-    elseif find(event, "^ENVIRONMENTAL") then
-        amount, overkill = select(2, ...)
-    else
-        amount, overkill = ...
-    end
-    local c = Stamp(timestamp)
-    local n = watched[dstGUID]
-    local id = type(spellId) == "number" and spellId or 0
-    local bySource = otherIndex[n]
-    if not bySource then
-        bySource = {}
-        otherIndex[n] = bySource
-    end
-    local src = srcGUID or ""
-    local bySpell = bySource[src]
-    local row = bySpell and bySpell[id]
-    if not row and #others >= OTHER_CAP then
-        src, id = "", 0
-        bySpell = bySource[src]
-        row = bySpell and bySpell[id]
-        srcGUID = src
-    end
-    if not row then
-        if not bySpell then
-            bySpell = {}
-            bySource[src] = bySpell
-        end
-        row = { n = n, src = src, srcName = srcName, srcFlags = srcFlags, spell = id, spellName = spellName,
-            school = school, hits = 0, amount = 0, over = 0, first = c }
-        bySpell[id] = row
-        others[#others + 1] = row
-    end
-    row.hits = row.hits + 1
-    row.amount = row.amount + (tonumber(amount) or 0)
-    overkill = tonumber(overkill) or 0
-    if overkill > 0 then
-        row.over = row.over + overkill
-        blowGame[dstGUID], blowLadder[dstGUID] = gameDamage, ladderDamage
-    end
-    row.last = c
-end
-
 local function Hostile(flags)
     return floor((flags or 0) / HOSTILE) % 2 == 1
 end
 
-local function Discover(guid, name, flags, subevent)
+local function Discover(guid, name, flags, subevent, t)
     checked[guid] = true
     if DEATH[subevent] or not Hostile(flags) then return end
     local entry = ns.Target.Entry(guid)
     if members[entry] then
-        Run(ns.Session.Discovered, "cleu", guid, name, entry)
+        ns.Session.Discovered(guid, name, entry, t)
+    end
+end
+
+local function Stamp(timestamp)
+    if msSeen >= 10 then return end
+    msSeen = msSeen + 1
+    if timestamp ~= floor(timestamp) then
+        msFraction = true
+    end
+    if msSeen == 10 or msFraction then
+        Probe("cleu.ms", msFraction and 1 or 0)
+        msSeen = 10
+    end
+end
+
+local function OnEncoded(s, t)
+    local event, srcGUID, srcFlags, dstGUID, dstFlags = s[2], s[3], s[5], s[6], s[8]
+    Units.Want(srcGUID, srcFlags)
+    Units.Want(dstGUID, dstFlags)
+    if DAMAGE[event] then
+        Units.Hurt(dstGUID, t)
+    end
+    if event == "SPELL_CAST_SUCCESS" and srcGUID ~= playerGuid then
+        Roster.SpellCast(srcGUID, s[9])
+    end
+    if Stream.Mode() ~= "part" or not recording then return end
+    Stamp(s[1])
+    if DEATH[event] and dstGUID then
+        Units.Died(dstGUID, t)
+    end
+    if not firstHit and DAMAGE[event] and dstGUID ~= playerGuid
+        and (srcGUID == playerGuid or (srcFlags or 0) % 2 == 1) then
+        firstHit = t
+    elseif DEATH[event] and (dstGUID == targetGuid or watched[dstGUID]) then
+        targetDied = t
+    end
+    local code = srcGUID == playerGuid and CAST[event]
+    if code == 1 then
+        lastStart = s[9]
+    elseif code == 2 and s[9] == lastStart then
+        succCast = succCast + 1
+    end
+    if members then
+        if srcGUID and not checked[srcGUID] then
+            Discover(srcGUID, s[4], srcFlags, event, t)
+        end
+        if dstGUID and not checked[dstGUID] then
+            Discover(dstGUID, s[7], dstFlags, event, t)
+        end
+    end
+    Account(event, srcGUID, srcFlags, dstGUID, dstFlags, s[9], s[10], s[11], s[12], s[13])
+    if DEATH[event] and watched[dstGUID] then
+        Recorder.SubjectDied(dstGUID, t)
+    elseif healing[dstGUID] and HEAL[event] and (tonumber(s[13]) or 0) > 0 and Recorder.Below(dstGUID) then
+        healing[dstGUID] = nil
+        Recorder.SubjectHealed(dstGUID, t)
+    end
+end
+
+Stream.OnCleu(OnEncoded)
+
+local function OnDropped(event, srcGUID, srcName, srcFlags, dstGUID, dstName, dstFlags)
+    Units.Want(srcGUID, srcFlags)
+    Units.Want(dstGUID, dstFlags)
+    local t = Now()
+    if DAMAGE[event] then
+        Units.Hurt(dstGUID, t)
+    end
+    if Stream.Mode() ~= "part" or not recording then return end
+    if DEATH[event] and dstGUID then
+        Units.Died(dstGUID, t)
+        if dstGUID == targetGuid then
+            targetDied = t
+        end
+    end
+    if members then
+        if srcGUID and not checked[srcGUID] then
+            Discover(srcGUID, srcName, srcFlags, event, t)
+        end
+        if dstGUID and not checked[dstGUID] then
+            Discover(dstGUID, dstName, dstFlags, event, t)
+        end
+    end
+end
+
+local function OnPaused(timestamp, event, srcGUID, srcName, srcFlags, dstGUID, dstName, dstFlags, ...)
+    Account(event, srcGUID, srcFlags, dstGUID, dstFlags, ...)
+    local t = Recorder.Abs()
+    if DEATH[event] and watched[dstGUID] then
+        Recorder.SubjectDied(dstGUID, t)
     end
 end
 
 frame:SetScript("OnEvent", function(self, event, timestamp, subevent, srcGUID, srcName, srcFlags, dstGUID, dstName,
-    dstFlags, ...)
+    dstFlags, a9, a10, a11, a12, a13, ...)
     seen = seen + 1
-    if not firstHit and DAMAGE[subevent] and dstGUID ~= playerGuid
-        and (srcGUID == playerGuid or (srcFlags or 0) % 2 == 1) then
-        firstHit = Now()
-    elseif DEATH[subevent] and (dstGUID == targetGuid or watched[dstGUID]) then
-        targetDied = Now()
+    if paused then
+        Run(OnPaused, "cleu", timestamp, subevent, srcGUID, srcName, srcFlags, dstGUID, dstName, dstFlags, a9, a10, a11,
+            a12, a13, ...)
+        return
     end
-    if members and not paused then
-        if srcGUID and not checked[srcGUID] then
-            Discover(srcGUID, srcName, srcFlags, subevent)
+    if not Keep(subevent, srcGUID, srcFlags, dstGUID, dstFlags, a9, a10, a11, a13) then
+        Mark(timestamp)
+        local ok, err = pcall(OnDropped, subevent, srcGUID, srcName, srcFlags, dstGUID, dstName, dstFlags)
+        if not ok then
+            Fail("cleu", err)
         end
-        if dstGUID and not checked[dstGUID] then
-            Discover(dstGUID, dstName, dstFlags, subevent)
-        end
+        return
     end
-    local keep, died
-    local healed = healing[dstGUID] and HEAL[subevent] and (tonumber((select(5, ...))) or 0) > 0
-        and Recorder.Below(dstGUID)
     if srcGUID == playerGuid then
-        local code = CAST[subevent]
-        if code then
-            if not paused then
-                Run(RecordCast, "cleu", timestamp, code, dstGUID, dstName, dstFlags, ...)
-            end
-            return
-        end
-        keep = true
-    elseif (srcFlags or 0) % 2 == 1 then
-        keep = true
-    elseif not aggregate and watched[srcGUID] and (CAST[subevent] or 3) < 3 then
-        keep = true
-    elseif dstGUID == playerGuid then
-        keep = TO_PLAYER[subevent] or HURT[subevent]
-    elseif dstGUID == targetGuid or watched[dstGUID] then
-        if TO_TARGET[subevent] or (srcGUID == dstGUID and HURT[subevent]) then
-            keep = true
-            died = DEATH[subevent] and watched[dstGUID]
-        elseif aggregate and not paused and watched[dstGUID] and DAMAGE[subevent] then
-            Run(AddOther, "cleu", timestamp, subevent, srcGUID, srcName, srcFlags, dstGUID, dstName, dstFlags, ...)
-        end
+        OwnEvent()
+    elseif dstGUID == playerGuid and subevent == "SPELL_INTERRUPT" then
+        ns.Cooldowns.Interrupted()
     end
-    if keep or healed then
-        if paused then
-            Run(Account, "cleu", subevent, srcGUID, srcFlags, dstGUID, dstFlags, ...)
-        else
-            Run(RecordEvent, "cleu", timestamp, subevent, srcGUID, srcName, srcFlags, dstGUID, dstName, dstFlags, ...)
+    sampleN = sampleN + 1
+    if sampleN >= SAMPLE_EVERY then
+        sampleN = 0
+        local start = debugprofilestop()
+        Cleu(timestamp, subevent, srcGUID, srcName, srcFlags, dstGUID, dstName, dstFlags, a9, a10, a11, a12, a13, ...)
+        local spent = debugprofilestop() - start
+        local counters = Stream.Counters()
+        counters.copyMs = counters.copyMs + spent
+        counters.copyN = counters.copyN + 1
+        if spent <= 0 then
+            counters.copyZero = counters.copyZero + 1
+        elseif not counters.copyMin or spent < counters.copyMin then
+            counters.copyMin = spent
         end
-        if died then
-            Run(Recorder.SubjectDied, "cleu", dstGUID)
-        elseif healed then
-            healing[dstGUID] = nil
-            Run(Recorder.SubjectHealed, "cleu", dstGUID)
-        end
+        return
     end
+    Cleu(timestamp, subevent, srcGUID, srcName, srcFlags, dstGUID, dstName, dstFlags, a9, a10, a11, a12, a13, ...)
 end)
 
-function CombatLog.Begin(player, target, aggregateOthers)
+function CombatLog.Listen(on)
+    if on then
+        frame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+    else
+        frame:UnregisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+    end
+end
+
+function CombatLog.Begin(player, target)
     playerGuid, targetGuid = player, target
     watched, healing = {}, {}
-    aggregate, others, otherIndex = aggregateOthers and true or false, {}, {}
     ownDamage, ladderDamage, gameDamage = 0, 0, 0
     blowGame, blowLadder = {}, {}
     firstHit, targetDied, guardians = nil, nil, {}
-    cleu0 = nil
-    units, unitCount = {}, 0
-    events, eventCount = {}, 0
-    spells, spellCount = {}, 0
-    reasons, reasonCount = {}, 0
-    auraNames, auraNameCount = {}, 0
-    repeats = {}
     seen, succCast, lastStart = 0, 0, nil
-    lastRecord = 0
     msSeen, msFraction = 0, false
     members, checked = nil, nil
     paused = false
-    frame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+    recording = true
 end
 
 function CombatLog.Members(entries)
@@ -431,39 +312,15 @@ function CombatLog.Watch(guid, n, friendly)
     healing[guid] = friendly or nil
 end
 
-function CombatLog.NameAura(id, name)
-    if not auraNames or spells[id] or auraNames[id] or auraNameCount >= AURA_NAME_CAP or not name then return end
-    auraNameCount = auraNameCount + 1
-    auraNames[id] = true
-    Write(format("D;%d;a;%s", id, Escape(name)))
-end
-
-function CombatLog.FlushRepeats()
-    if not repeats then return end
-    local list = {}
-    for sp in pairs(repeats) do
-        list[#list + 1] = sp
-    end
-    table.sort(list)
-    for _, sp in ipairs(list) do
-        FlushRepeat(sp)
-    end
-end
-
 function CombatLog.Pause()
+    Stream.Flush()
     paused = true
 end
 
 function CombatLog.End()
-    frame:UnregisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-    CombatLog.FlushRepeats()
-    for _, row in ipairs(others) do
-        local src = row.src ~= "" and UnitId(row.src, row.srcName, row.srcFlags) or ""
-        local sp = row.spell ~= 0 and SpellId(row.spell, row.spellName, row.school) or "0"
-        Store.Force(format("O;%d;%s;%s;%d;%.0f;%.0f;%d;%d", row.n, src, sp, row.hits, row.amount, row.over, row.first,
-            row.last))
-    end
-    return { seen = seen, succCast = succCast, cleu0 = cleu0, ownDamage = ownDamage, ladderDamage = ladderDamage,
-        gameDamage = gameDamage, others = #others,
-        firstHit = firstHit, targetDied = targetDied }
+    Stream.Flush()
+    recording = false
+    paused = false
+    return { seen = seen, succCast = succCast, ownDamage = ownDamage, ladderDamage = ladderDamage,
+        gameDamage = gameDamage, firstHit = firstHit, targetDied = targetDied }
 end

@@ -7,38 +7,53 @@ local D = ns.Data
 local Jobs = ns.Jobs
 
 local concat = table.concat
+local Text = ns.Text
 local floor, min = math.floor, math.min
 local find, match = string.find, string.match
 
-local DB_VERSION = 5
-local CHUNK_LINES = 128
-local CHUNK_BYTES = 8192
+local DB_VERSION = 6
+local CHUNK_LINES = 1024
+local CHUNK_BYTES = 16384
 local MODS_CAP = 64
 local ERRORS_CAP = 20
 local CLEAN_CAP = 20
+local LOAD_CAP = 20
+local EVICTED_CAP = 64
+local INSP_CAP = 64
 local SPARE = 1048576
 local WARM_CHUNKS = 64
+local LUA_LIMIT_KB = 614400
+local LOW_CAP = 25165824
+local HINT_SHARE = 0.75
+local EVICT_ORDER = { manual = 1, trash = 2, dummy = 3, boss = 4 }
 
-Store.DB_CAP = 31457280
-Store.FIGHT_CAP = 8388608
+Store.DB_CAP = 50331648
+Store.FIGHT_CAP = 20971520
 Store.RESERVE = 262144
+Store.CHUNK_LINES = CHUNK_LINES
+Store.CHUNK_BYTES = CHUNK_BYTES
 
 local db
+local insp = {}
 local cur, chunks
+local sized, later = {}, {}
+local lazy, deferring = false, false
 local buf = {}
 local bufN, bufBytes = 0, 0
 local records, bytes, dropped = 0, 0, 0
 local capped = false
 local dbBytes = 0
-local fights
+local fights, fightOf, closing
+local FightById, Summarize
 local keepOf, onEvict
 local shedJob, shedDone
+local hinted = false
 local whoOf = setmetatable({}, { __mode = "k" })
 local sizeOf = setmetatable({}, { __mode = "k" })
 local refsOf = setmetatable({}, { __mode = "k" })
 
 local function DropFights()
-    fights = nil
+    fights, fightOf, closing = nil, nil, nil
 end
 
 local function Measure(session)
@@ -108,6 +123,11 @@ local function Recount()
             dbBytes = dbBytes + #line + 1
         end
     end
+    for _, list in ipairs({ db.load, db.evicted }) do
+        for _, line in ipairs(list) do
+            dbBytes = dbBytes + #line + 1
+        end
+    end
 end
 
 local function RestartNumbering()
@@ -127,7 +147,24 @@ function Store.Init(saved)
         saved.autoLog = false
     end
     saved.v = DB_VERSION
+    local luaKB = collectgarbage("count")
+    local gcKB, gcMs
+    if luaKB > LUA_LIMIT_KB then
+        local start = debugprofilestop()
+        collectgarbage("collect")
+        gcKB = collectgarbage("count")
+        gcMs = debugprofilestop() - start
+    end
+    Store.luaKB0 = luaKB
+    Store.liveKB0 = gcKB or luaKB
+    Store.capDropped = Store.liveKB0 > LUA_LIMIT_KB
+    if Store.capDropped then
+        Store.DB_CAP = LOW_CAP
+    end
     saved.cap = Store.DB_CAP
+    if saved.trash == nil then
+        saved.trash = true
+    end
     if saved.enabled == nil then
         saved.enabled = true
     end
@@ -137,7 +174,7 @@ function Store.Init(saved)
     if saved.boss == nil then
         saved.boss = true
     end
-    for _, key in ipairs({ "sessions", "statics", "staticLast", "mods", "ui", "clean" }) do
+    for _, key in ipairs({ "sessions", "statics", "staticLast", "mods", "ui", "clean", "load", "evicted" }) do
         if type(saved[key]) ~= "table" then
             saved[key] = {}
         end
@@ -145,6 +182,7 @@ function Store.Init(saved)
     if type(saved.errors) ~= "table" then
         saved.errors = nil
     end
+    saved.insp = nil
     saved.ui.mine = nil
     for _, session in ipairs(saved.sessions) do
         if type(session.chunks) ~= "table" then
@@ -158,10 +196,27 @@ function Store.Init(saved)
     end
     saved.nextId = tonumber(saved.nextId) or (#saved.sessions + 1)
     saved.staticNext = tonumber(saved.staticNext) or 1
+    local probe, safe = {}, {}
+    for byte = 1, 255 do
+        if byte ~= 26 then
+            probe[#probe + 1] = string.char(byte)
+            if byte ~= 10 and byte ~= 13 then
+                safe[#safe + 1] = string.char(byte)
+            end
+        end
+    end
+    saved.probe7 = concat(safe)
+    SirusMythicLogProbe = concat(probe)
     db = saved
     DropFights()
     RestartNumbering()
     Recount()
+    local ms = debugprofilestop() - (ns.loadStart or 0) - (gcMs or 0)
+    Store.loadLine = ns.KV("LOAD", "at", time(), "ms", floor(ms + 0.5), "dbKB", floor(dbBytes / 1024 + 0.5),
+        "luaKB", floor(luaKB + 0.5), "gcKB", gcKB and floor(gcKB + 0.5),
+        "gcMs", gcMs and floor(gcMs + 0.5))
+    Store.loadProbe = floor(ms + 0.5) .. "," .. floor(dbBytes / 1024 + 0.5) .. "," .. floor(luaKB + 0.5)
+    Store.AddLine(db.load, Store.loadLine, LOAD_CAP)
     if #db.sessions > 0 then
         Jobs.Add("warm", Store.Warm)
     end
@@ -208,6 +263,10 @@ function Store.Hooks(keep, evicted)
     keepOf, onEvict = keep, evicted
 end
 
+function Store.PeekId()
+    return #db.sessions == 0 and 1 or db.nextId
+end
+
 function Store.NextId()
     local id = db.nextId
     db.nextId = id + 1
@@ -216,7 +275,17 @@ end
 
 function Store.Flush()
     if not cur or bufN == 0 then return end
-    chunks[#chunks + 1] = concat(buf, "\n", 1, bufN)
+    if lazy then
+        local list = { counted = bufBytes }
+        for i = 1, bufN do
+            list[i] = buf[i]
+        end
+        chunks[#chunks + 1] = ""
+        later[#chunks] = list
+        lazy = false
+    else
+        chunks[#chunks + 1] = concat(buf, "\n", 1, bufN)
+    end
     dbBytes = dbBytes + bufBytes
     for i = 1, bufN do
         buf[i] = nil
@@ -226,7 +295,18 @@ function Store.Flush()
 end
 
 local function Push(line)
-    local size = #line + 1
+    local size = 0
+    if type(line) == "table" and not deferring then
+        line = Text(line)
+    end
+    if type(line) == "table" then
+        lazy = true
+    else
+        size = #line + 1
+        if find(line, "STATIC;id=", 1, true) then
+            ChunkRefs(line, Refs(cur))
+        end
+    end
     bufN = bufN + 1
     buf[bufN] = line
     bufBytes = bufBytes + size
@@ -240,13 +320,7 @@ end
 
 local Shed, Cap
 
-function Store.Write(line)
-    if not cur or not line then return nil end
-    if capped then
-        dropped = dropped + 1
-        return nil
-    end
-    local index = Push(line)
+local function Check(index)
     if bytes + Store.RESERVE > Store.FIGHT_CAP then
         Cap(true)
         return index
@@ -254,6 +328,10 @@ function Store.Write(line)
     local used = dbBytes + bufBytes + Store.RESERVE
     if used + SPARE > Store.DB_CAP and not shedJob and not shedDone then
         shedJob = Jobs.Add("shed", Shed, true)
+    end
+    if not hinted and used > Store.DB_CAP * HINT_SHARE then
+        hinted = true
+        ns.Print("место для логов занято на 75%: отправьте файл на upload.sirusmythic.ru и нажмите «Очистить всё» в /sml")
     end
     if used > Store.DB_CAP then
         Jobs.Finish(shedJob)
@@ -264,9 +342,59 @@ function Store.Write(line)
     return index
 end
 
+function Store.Write(line)
+    if not cur or not line then return nil end
+    if capped then
+        dropped = dropped + 1
+        return nil
+    end
+    return Check(Push(line))
+end
+
+function Store.Reserve(n, size)
+    if not cur then return nil end
+    if capped then
+        dropped = dropped + n
+        return nil
+    end
+    Store.Flush()
+    local slot = #chunks + 1
+    chunks[slot] = ""
+    sized[slot] = size ~= nil
+    size = size or 1
+    dbBytes = dbBytes + size
+    bytes = bytes + size
+    records = records + n
+    cur.bytes, cur.records = bytes, records
+    if n > 0 then
+        Check(records)
+    end
+    return slot
+end
+
+function Store.Fill(slot, text)
+    if not cur or sized[slot] == nil then return false end
+    chunks[slot] = text
+    ChunkRefs(text, Refs(cur))
+    local size = #text
+    if not sized[slot] then
+        dbBytes = dbBytes + size
+        bytes = bytes + size
+        cur.bytes = bytes
+    end
+    sized[slot] = nil
+    if sizeOf[cur] then
+        sizeOf[cur] = sizeOf[cur] + size
+    end
+    return true
+end
+
 function Store.ReplaceLast(index, line)
     if not cur or capped or index ~= records or bufN == 0 then return false end
     local delta = #line - #buf[bufN]
+    if find(line, "STATIC;id=", 1, true) then
+        ChunkRefs(line, Refs(cur))
+    end
     buf[bufN] = line
     bufBytes = bufBytes + delta
     bytes = bytes + delta
@@ -275,35 +403,145 @@ end
 
 function Store.Force(line)
     if cur and line then
-        Push(line)
+        return Push(line)
     end
 end
 
-function Store.WriteChunk(text)
-    Store.Flush()
-    chunks[#chunks + 1] = text
-    ChunkRefs(text, Refs(cur))
-    local size = #text + 1
-    dbBytes = dbBytes + size
-    bytes = bytes + size
-    cur.bytes = bytes
+function Store.Settle()
+    deferring = false
+    while true do
+        local slot, list = next(later)
+        if not slot then return end
+        later[slot] = nil
+        local text = {}
+        for i = 1, #list do
+            text[i] = Text(list[i])
+        end
+        text = concat(text, "\n")
+        chunks[slot] = text
+        ChunkRefs(text, Refs(cur))
+        local size = #text + 1 - list.counted
+        dbBytes = dbBytes + size
+        bytes = bytes + size
+        cur.bytes = bytes
+        if sizeOf[cur] then
+            sizeOf[cur] = sizeOf[cur] + #text
+        end
+        Jobs.Yield()
+    end
+end
+
+function Store.AddLine(list, line, cap)
+    if #list >= cap then
+        dbBytes = dbBytes - #list[1] - 1
+        table.remove(list, 1)
+    end
+    list[#list + 1] = line
+    dbBytes = dbBytes + #line + 1
+end
+
+function Store.Inspected(guid, text)
+    if not insp[guid] then
+        local count = 0
+        for _ in pairs(insp) do
+            count = count + 1
+        end
+        if count >= INSP_CAP then
+            local oldest, oldestAt
+            for key, line in pairs(insp) do
+                local at = tonumber(match(line, ";at=(%d+)")) or 0
+                if not oldestAt or at < oldestAt then
+                    oldest, oldestAt = key, at
+                end
+            end
+            if oldest then
+                insp[oldest] = nil
+            end
+        end
+    end
+    insp[guid] = text
+end
+
+function Store.InspectOf(guid)
+    return insp[guid]
+end
+
+function Store.ReplaceChunk(session, index, text)
+    local old = session.chunks[index]
+    if not old then return false end
+    session.chunks[index] = text
+    local delta = #text - #old
+    dbBytes = dbBytes + delta
+    session.bytes = (session.bytes or 0) + delta
+    if sizeOf[session] then
+        sizeOf[session] = sizeOf[session] + delta
+    end
+    if refsOf[session] then
+        ChunkRefs(text, refsOf[session])
+    end
+    local fight = fightOf and fightOf[session]
+    if fight then
+        Summarize(fight)
+    end
+    return true
+end
+
+function Store.Holds(session)
+    for _, entry in ipairs(db.sessions) do
+        if entry == session then return true end
+    end
+    return false
+end
+
+function Store.ChunkCount(session)
+    return #session.chunks
+end
+
+FightById = function(id)
+    if not fights or id == nil then return nil end
+    for _, fight in ipairs(fights) do
+        local first = fight.first or fight.entries[#fight.entries]
+        if first.kind ~= "snap" and first.id == id then
+            return fight
+        end
+    end
+    return nil
 end
 
 function Store.Open(session)
     cur = session
     chunks = session.chunks
+    sized, later, lazy, deferring = {}, {}, false, true
     records, bytes, dropped = 0, 0, 0
     capped, shedDone = false, false
     Refs(session)
     db.sessions[#db.sessions + 1] = session
-    DropFights()
+    if fights then
+        local fight = session.kind ~= "snap" and FightById(session.id)
+        if fight then
+            for i, other in ipairs(fights) do
+                if other == fight then
+                    table.remove(fights, i)
+                    break
+                end
+            end
+            table.insert(fight.entries, 1, session)
+        else
+            fight = { entries = { session } }
+        end
+        table.insert(fights, 1, fight)
+        fightOf[session] = fight
+        closing = nil
+    end
 end
 
 function Store.Close(state)
     Store.Flush()
+    Store.Settle()
     cur.bytes, cur.records, cur.dropped = bytes, records, dropped
     cur.state = capped and "capped" or state
     local closed = cur
+    closing = fightOf and fightOf[closed] or nil
     cur, chunks = nil, nil
     return closed
 end
@@ -313,6 +551,7 @@ function Store.Append(session, line)
         Store.Force(line)
         return
     end
+    line = Text(line)
     session.chunks[#session.chunks + 1] = line
     dbBytes = dbBytes + #line + 1
     session.bytes = (session.bytes or 0) + #line + 1
@@ -321,6 +560,10 @@ function Store.Append(session, line)
     end
     if refsOf[session] then
         ChunkRefs(line, refsOf[session])
+    end
+    local fight = fightOf and fightOf[session]
+    if fight then
+        Summarize(fight)
     end
 end
 
@@ -350,6 +593,7 @@ function Store.LastStatic(key)
 end
 
 function Store.AddMod(line)
+    line = Text(line)
     local list = db.mods
     if #list >= MODS_CAP then
         dbBytes = dbBytes - #list[1] - 1
@@ -372,7 +616,7 @@ function Store.AddError(line)
     dbBytes = dbBytes + #line + 1
 end
 
-local function Summarize(fight)
+Summarize = function(fight)
     local parts = fight.entries
     local first, newest = parts[#parts], parts[1]
     local ms, bytes, weighted, weight = 0, 0, 0, 0
@@ -401,12 +645,16 @@ end
 
 function Store.Fights()
     if fights then
-        for _, fight in ipairs(fights) do
-            Summarize(fight)
+        local live = cur and fightOf[cur]
+        if live then
+            Summarize(live)
+        end
+        if closing and closing ~= live then
+            Summarize(closing)
         end
         return fights
     end
-    local list, byId = {}, {}
+    local list, byId, of = {}, {}, setmetatable({}, { __mode = "k" })
     for index = #db.sessions, 1, -1 do
         local entry = db.sessions[index]
         local fight = entry.kind ~= "snap" and byId[entry.id]
@@ -418,12 +666,21 @@ function Store.Fights()
             end
         end
         fight.entries[#fight.entries + 1] = entry
+        of[entry] = fight
     end
     for _, fight in ipairs(list) do
         Summarize(fight)
     end
-    fights = list
+    fights, fightOf = list, of
+    closing = cur == nil and #db.sessions > 0 and of[db.sessions[#db.sessions]] or nil
     return list
+end
+
+function Store.Fight(id)
+    if not fights then
+        Store.Fights()
+    end
+    return FightById(id)
 end
 
 local function Recorded(entry)
@@ -434,6 +691,16 @@ local function Recorded(entry)
         local line = type(chunk) == "string" and match(chunk, "\nPLAYER;([^\n]*)")
         if line then
             local spec = ns.MainTab(match(chunk, "\nTALENTGROUP;[^\n]-;points=(%d+)/(%d+)/(%d+)"))
+            if not spec then
+                for id in chunk:gmatch("\nSTATIC;id=(%d+)") do
+                    local static = db.statics[tonumber(id)]
+                    local text = static and static.text
+                    if text and find(text, "TALENTGROUP;", 1, true) then
+                        spec = ns.MainTab(match(text, "TALENTGROUP;[^\n]-;points=(%d+)/(%d+)/(%d+)"))
+                        break
+                    end
+                end
+            end
             return match(line, ";classToken=([^;]*)"), spec, match(line, "^name=([^;]*)")
         end
     end
@@ -545,8 +812,16 @@ local function Plan(keep, spare)
         end
     end
     local list, drop, gone = Store.Fights(), {}, {}
+    local order = {}
     for index = #list, 1, -1 do
-        local fight = list[index]
+        order[#order + 1] = list[index]
+    end
+    table.sort(order, function(a, b)
+        local ka, kb = EVICT_ORDER[Store.KindOf(a.first)] or 4, EVICT_ORDER[Store.KindOf(b.first)] or 4
+        if ka ~= kb then return ka < kb end
+        return (a.first.id or 0) < (b.first.id or 0)
+    end)
+    for _, fight in ipairs(order) do
         if Removable(fight, keep) then
             gone[#gone + 1] = fight
             for _, entry in ipairs(fight.entries) do
@@ -565,6 +840,22 @@ local function Plan(keep, spare)
         end
     end
     return nil
+end
+
+function Store.KindOf(entry)
+    if entry.manual then return "manual" end
+    if entry.mode == "trash" then return "trash" end
+    if entry.mode == "boss" then return "boss" end
+    return "dummy"
+end
+
+local function Evicted(gone, why)
+    for _, fight in ipairs(gone) do
+        for _, entry in ipairs(fight.entries) do
+            Store.AddLine(db.evicted, ns.KV("EV", "at", time(), "id", entry.id, "part", entry.part,
+                "mode", Store.KindOf(entry), "bytes", Size(entry), "started", entry.started, "why", why), EVICTED_CAP)
+        end
+    end
 end
 
 local function Drop(drop, total)
@@ -615,6 +906,7 @@ function Store.Evict(spare)
     local drop, gone, total = Plan(Keep(), spare or 0)
     if not drop then return nil end
     Drop(drop, total)
+    Evicted(gone, "db")
     if onEvict then
         onEvict(gone)
     end
@@ -650,7 +942,9 @@ function Store.Reset()
     db.mods = {}
     db.errors = nil
     db.clean = {}
+    db.evicted = {}
     dbBytes = 0
+    Recount()
     shedDone = false
     RestartNumbering()
     return true

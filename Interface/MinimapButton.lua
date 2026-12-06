@@ -68,10 +68,29 @@ border:SetHeight(53)
 border:SetPoint("TOPLEFT")
 border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
 
-local dot = button:CreateTexture(nil, "OVERLAY")
-dot:SetWidth(10)
-dot:SetHeight(10)
-dot:SetPoint("BOTTOMRIGHT", -5, 5)
+local badge = CreateFrame("Frame", nil, button)
+badge:SetFrameLevel(button:GetFrameLevel() + 1)
+badge:SetWidth(1)
+badge:SetHeight(1)
+badge:SetPoint("CENTER", button, "BOTTOMRIGHT", -6, 6)
+local dot = badge:CreateTexture(nil, "ARTWORK")
+local disc = dot:SetTexture(ns.Style.dot.body)
+if disc then
+    local ring = badge:CreateTexture(nil, "BORDER")
+    ring:SetTexture(ns.Style.shape.knob.file)
+    ring:SetVertexColor(0.043, 0.047, 0.063)
+    ring:SetWidth(11 * 1.6)
+    ring:SetHeight(11 * 1.6)
+    ring:SetPoint("CENTER", badge, "CENTER")
+    dot:SetWidth(8 * ns.Style.dot.bodyScale)
+    dot:SetHeight(8 * ns.Style.dot.bodyScale)
+    dot:SetPoint("CENTER", badge, "CENTER")
+else
+    dot = button:CreateTexture(nil, "OVERLAY")
+    dot:SetWidth(10)
+    dot:SetHeight(10)
+    dot:SetPoint("BOTTOMRIGHT", -5, 5)
+end
 
 local function Status()
     local state = Session.State()
@@ -129,7 +148,12 @@ end
 
 function Button.Refresh()
     local state = Status()
-    dot:SetTexture(DOT[state])
+    if disc then
+        local color = ns.Style.state[state == "off" and Session.State() ~= "off" and "full" or state]
+        dot:SetVertexColor(color[1], color[2], color[3])
+    else
+        dot:SetTexture(DOT[state])
+    end
     icon:SetDesaturated(state == "off")
     if GameTooltip:IsOwned(button) then
         ShowTooltip(button)

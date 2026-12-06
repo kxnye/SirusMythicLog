@@ -6,16 +6,21 @@ ns.Snapshot, ns.Book, ns.Cache, ns.Modifier, ns.CleanStats = Snapshot, Book, Cac
 local D = ns.Data
 local Store = ns.Store
 local KV = ns.KV
+local Yield, Call = ns.Jobs.Yield, ns.Jobs.Call
 
 local floor, min = math.floor, math.min
-local format, gsub, match, find = string.format, string.gsub, string.match, string.find
+local format, gsub, match, find, sub, byte = string.format, string.gsub, string.match, string.find, string.sub, string.byte
 local concat, tinsert = table.concat, table.insert
+
+local function gmatchLines(text)
+    return string.gmatch(text .. "\n", "(.-)\n")
+end
 
 local NATIVE = 1
 local FACTIONS = { 932, 934 }
 
-local auras, full, gearLinks
 local changedAt = 0
+local changedWhy
 
 local function Clean(value)
     if value == nil then return "" end
@@ -31,13 +36,6 @@ local function Clean(value)
     text = gsub(text, "^%s+", "")
     text = gsub(text, "%s+$", "")
     return text
-end
-
-local function Raw(value)
-    if type(value) == "number" then
-        return format("%.9g", value)
-    end
-    return value
 end
 
 local function Value(value)
@@ -57,21 +55,47 @@ local Writer = {}
 Writer.__index = Writer
 
 function Writer:Line(tag, ...)
-    local parts = { tag }
-    for i = 1, select("#", ...), 2 do
-        local key, value = select(i, ...)
+    local list = self.target and self[self.target] or self.lines
+    list[#list + 1] = { v = true, n = select("#", ...), tag, ... }
+end
+
+function Writer:Raw(tag, ...)
+    local list = self.lines
+    list[#list + 1] = { v = true, r = true, n = select("#", ...), tag, ... }
+end
+
+function Writer:KV(tag, ...)
+    local list = self.lines
+    list[#list + 1] = ns.Line(tag, ...)
+end
+
+function Writer:Add(entry)
+    self.lines[#self.lines + 1] = entry
+end
+
+function Writer.Text(e)
+    if type(e) == "string" or not e.v then return ns.Text(e) end
+    local parts = { e[1] }
+    local raw = e.r
+    for i = 2, e.n, 2 do
+        local value = e[i + 1]
         if value ~= nil then
-            local text = Value(value)
+            local text = raw and type(value) == "number" and format("%.9g", value) or Value(value)
             if text ~= "" then
-                parts[#parts + 1] = key .. "=" .. text
+                parts[#parts + 1] = e[i] .. "=" .. text
             end
         end
     end
-    self.lines[#self.lines + 1] = concat(parts, ";")
+    return concat(parts, ";")
 end
 
-function Writer:Add(line)
-    self.lines[#self.lines + 1] = line
+function Writer.Tag(e)
+    if type(e) == "string" then return match(e, "^[^;]*") end
+    return e[1]
+end
+
+local function NewWriter()
+    return setmetatable({ lines = {}, talents = {}, items = {} }, Writer)
 end
 
 local function ParseGuid(hex)
@@ -124,8 +148,8 @@ local function WriteIdentity(w)
     end
 end
 
-local function FirstAura(known)
-    for _, list in ipairs({ auras.buffs, auras.debuffs }) do
+local function FirstAura(w, known)
+    for _, list in ipairs({ w.auras.buffs, w.auras.debuffs }) do
         for _, aura in ipairs(list) do
             if known[aura.spellId] then return aura end
         end
@@ -133,17 +157,17 @@ local function FirstAura(known)
 end
 
 local function WriteBoosts(w)
-    local category = FirstAura(D.CATEGORY)
+    local category = FirstAura(w, D.CATEGORY)
     if category then
         local info = D.CATEGORY[category.spellId]
         w:Line("CATEGORY", "rank", info.rank, "plus", info.plus, "points", D.CategoryPoints(info.rank, info.plus),
             "spellId", category.spellId, "name", category.name)
     end
-    local vip = FirstAura(D.VIP_LEVEL)
+    local vip = FirstAura(w, D.VIP_LEVEL)
     if vip then
         w:Line("VIP", "level", D.VIP_LEVEL[vip.spellId], "spellId", vip.spellId, "name", vip.name)
     end
-    local zodiac = FirstAura(D.ZODIAC)
+    local zodiac = FirstAura(w, D.ZODIAC)
     if zodiac then
         w:Line("ZODIAC", "spellId", zodiac.spellId, "name", D.ZODIAC[zodiac.spellId], "aura", zodiac.name)
     end
@@ -160,12 +184,11 @@ local function WriteBoosts(w)
         w:Line("UPS", "api", 0)
         return
     end
-    w:Line("UPS", "api", 1, "total", Raw(total), "max", Raw(maxPoints), "available", Raw(available),
-        "spent", Raw(spent), "count", count)
+    w:Raw("UPS", "api", 1, "total", total, "max", maxPoints, "available", available, "spent", spent, "count", count)
     for i = 1, count do
         local name, points, bonus, perPoint = info.GetBonusStatInfo(i)
-        w:Line("BOOST", "id", i, "stat", D.BOOST_KEY[i] or ("boost" .. i), "name", name, "points", Raw(points),
-            "bonus", Raw(bonus), "perPoint", Raw(perPoint))
+        w:Raw("BOOST", "id", i, "stat", D.BOOST_KEY[i] or ("boost" .. i), "name", name, "points", points,
+            "bonus", bonus, "perPoint", perPoint)
     end
 end
 
@@ -250,89 +273,86 @@ local function WriteStats(w)
         w:Line("RES", "school", school, "name", SchoolName(school + 1), "value", total, "base", base, "pos", pos,
             "neg", neg)
     end
-    for id = 1, 25 do
-        w:Line("RATING", "id", id, "key", D.RATING_KEY[id], "value", GetCombatRating(id),
-            "pct", GetCombatRatingBonus(id))
-    end
 end
 
 local function WriteRawStats(w)
     for i = 1, 5 do
         local stat, effective, pos, neg = UnitStat("player", i)
-        w:Line("RAW_STAT", "id", D.STAT_KEY[i], "stat", Raw(stat), "effective", Raw(effective), "pos", Raw(pos),
-            "neg", Raw(neg))
+        w:Raw("RAW_STAT", "id", D.STAT_KEY[i], "stat", stat, "effective", effective, "pos", pos,
+            "neg", neg)
     end
 
     local armorBase, armorEffective, armor, armorPos, armorNeg = UnitArmor("player")
-    w:Line("RAW_ARMOR", "base", Raw(armorBase), "effective", Raw(armorEffective), "armor", Raw(armor),
-        "pos", Raw(armorPos), "neg", Raw(armorNeg))
+    w:Raw("RAW_ARMOR", "base", armorBase, "effective", armorEffective, "armor", armor,
+        "pos", armorPos, "neg", armorNeg)
 
     local defense, defenseMod = UnitDefense("player")
-    w:Line("RAW_DEFENSE", "base", Raw(defense), "mod", Raw(defenseMod), "total", Raw(defense + defenseMod))
+    w:Raw("RAW_DEFENSE", "base", defense, "mod", defenseMod, "total", defense + defenseMod)
 
-    w:Line("RAW_AVOID", "dodge", Raw(GetDodgeChance()), "parry", Raw(GetParryChance()), "block", Raw(GetBlockChance()),
-        "blockValue", Raw(GetShieldBlock()))
-    w:Line("RAW_CRIT_HELPERS", "melee", Raw(GetCritChance()), "ranged", Raw(GetRangedCritChance()),
-        "fromAgi", Raw(GetCritChanceFromAgility("player")),
-        "spellFromInt", Raw(GetSpellCritChanceFromIntellect("player")))
+    w:Raw("RAW_AVOID", "dodge", GetDodgeChance(), "parry", GetParryChance(), "block", GetBlockChance(),
+        "blockValue", (GetShieldBlock()))
+    w:Raw("RAW_CRIT_HELPERS", "melee", GetCritChance(), "ranged", GetRangedCritChance(),
+        "fromAgi", GetCritChanceFromAgility("player"),
+        "spellFromInt", (GetSpellCritChanceFromIntellect("player")))
     for school = 2, 7 do
-        w:Line("RAW_SPELL_CRIT", "school", school, "value", Raw(GetSpellCritChance(school)))
+        w:Raw("RAW_SPELL_CRIT", "school", school, "value", (GetSpellCritChance(school)))
     end
     for id = 1, 25 do
-        w:Line("RAW_RATING", "id", id, "key", D.RATING_KEY[id], "rating", Raw(GetCombatRating(id)),
-            "bonus", Raw(GetCombatRatingBonus(id)))
+        w:Raw("RAW_RATING", "id", id, "key", D.RATING_KEY[id], "rating", GetCombatRating(id),
+            "bonus", (GetCombatRatingBonus(id)))
     end
 
     local ap, apPos, apNeg = UnitAttackPower("player")
-    w:Line("RAW_AP", "base", Raw(ap), "pos", Raw(apPos), "neg", Raw(apNeg), "total", Raw(ap + apPos + apNeg))
+    w:Raw("RAW_AP", "base", ap, "pos", apPos, "neg", apNeg, "total", ap + apPos + apNeg)
     local rap, rapPos, rapNeg = UnitRangedAttackPower("player")
-    w:Line("RAW_RAP", "base", Raw(rap), "pos", Raw(rapPos), "neg", Raw(rapNeg), "total", Raw(rap + rapPos + rapNeg))
+    w:Raw("RAW_RAP", "base", rap, "pos", rapPos, "neg", rapNeg, "total", rap + rapPos + rapNeg)
 
     local _, str = UnitStat("player", 1)
     local _, agi = UnitStat("player", 2)
-    w:Line("RAW_AP_HELPERS", "str", Raw(str), "fromStr", Raw(GetAttackPowerForStat(1, str)), "agi", Raw(agi),
-        "fromAgi", Raw(GetAttackPowerForStat(2, agi)))
+    w:Raw("RAW_AP_HELPERS", "str", str, "fromStr", GetAttackPowerForStat(1, str), "agi", agi,
+        "fromAgi", (GetAttackPowerForStat(2, agi)))
 
     local expertise, expertiseOff = GetExpertise()
     local expertisePct, expertiseOffPct = GetExpertisePercent()
-    w:Line("RAW_EXPERTISE", "main", Raw(expertise), "off", Raw(expertiseOff), "mainPct", Raw(expertisePct),
-        "offPct", Raw(expertiseOffPct))
+    w:Raw("RAW_EXPERTISE", "main", expertise, "off", expertiseOff, "mainPct", expertisePct,
+        "offPct", expertiseOffPct)
 
     local mainSpeed, offSpeed = UnitAttackSpeed("player")
-    w:Line("RAW_MELEE_SPEED", "main", Raw(mainSpeed), "off", Raw(offSpeed))
+    w:Raw("RAW_MELEE_SPEED", "main", mainSpeed, "off", offSpeed)
 
     local minDamage, maxDamage, minOff, maxOff, physicalPos, physicalNeg, percent = UnitDamage("player")
-    w:Line("RAW_MELEE_DAMAGE", "min", Raw(minDamage), "max", Raw(maxDamage), "minOff", Raw(minOff),
-        "maxOff", Raw(maxOff), "physicalPos", Raw(physicalPos), "physicalNeg", Raw(physicalNeg),
-        "percent", Raw(percent))
+    w:Raw("RAW_MELEE_DAMAGE", "min", minDamage, "max", maxDamage, "minOff", minOff,
+        "maxOff", maxOff, "physicalPos", physicalPos, "physicalNeg", physicalNeg,
+        "percent", percent)
 
     local rangedSpeed, rangedMin, rangedMax, rangedPos, rangedNeg, rangedPercent = UnitRangedDamage("player")
-    w:Line("RAW_RANGED_DAMAGE", "speed", Raw(rangedSpeed), "min", Raw(rangedMin), "max", Raw(rangedMax),
-        "physicalPos", Raw(rangedPos), "physicalNeg", Raw(rangedNeg), "percent", Raw(rangedPercent))
+    w:Raw("RAW_RANGED_DAMAGE", "speed", rangedSpeed, "min", rangedMin, "max", rangedMax,
+        "physicalPos", rangedPos, "physicalNeg", rangedNeg, "percent", rangedPercent)
 
     for school = 2, 7 do
-        w:Line("RAW_SPELL_POWER", "school", school, "value", Raw(GetSpellBonusDamage(school)))
+        w:Raw("RAW_SPELL_POWER", "school", school, "value", (GetSpellBonusDamage(school)))
     end
-    w:Line("RAW_HEALING", "value", Raw(GetSpellBonusHealing()))
-    w:Line("RAW_PENETRATION", "spell", Raw(GetSpellPenetration()), "armorPct", Raw(GetArmorPenetration()))
+    w:Raw("RAW_HEALING", "value", (GetSpellBonusHealing()))
+    w:Raw("RAW_PENETRATION", "spell", GetSpellPenetration(), "armorPct", (GetArmorPenetration()))
 
     local regen, regenCasting = GetManaRegen()
-    w:Line("RAW_MANA_REGEN", "normalPerSec", Raw(regen), "castingPerSec", Raw(regenCasting),
-        "normalMP5", Raw(regen * 5), "castingMP5", Raw(regenCasting * 5))
+    w:Raw("RAW_MANA_REGEN", "normalPerSec", regen, "castingPerSec", regenCasting,
+        "normalMP5", regen * 5, "castingMP5", regenCasting * 5)
 
     if GetUnitMaxHealthModifier then
-        w:Line("RAW_HEALTH_MOD", "value", Raw(GetUnitMaxHealthModifier("player")))
+        w:Raw("RAW_HEALTH_MOD", "value", (GetUnitMaxHealthModifier("player")))
     end
 end
 
 local function WriteAuras(w)
-    for _, aura in ipairs(auras.buffs) do
+    for _, aura in ipairs(w.auras.buffs) do
         w:Line("BUFF", "i", aura.index, "spellId", aura.spellId, "name", aura.name, "rank", aura.rank,
-            "stacks", aura.count, "duration", aura.duration, "caster", aura.caster)
+            "stacks", aura.count, "duration", aura.duration, "caster", aura.caster, "casterGuid", aura.casterGuid)
     end
-    for _, aura in ipairs(auras.debuffs) do
+    for _, aura in ipairs(w.auras.debuffs) do
         w:Line("DEBUFF", "i", aura.index, "spellId", aura.spellId, "name", aura.name, "rank", aura.rank,
-            "stacks", aura.count, "duration", aura.duration, "type", aura.debuffType, "caster", aura.caster)
+            "stacks", aura.count, "duration", aura.duration, "type", aura.debuffType, "caster", aura.caster,
+            "casterGuid", aura.casterGuid)
     end
 end
 
@@ -391,6 +411,8 @@ local function EachGlyph(visit)
 end
 
 local function WriteTalents(w)
+    w:Add("\001talents")
+    w.target = "talents"
     local groups, active = TalentGroups()
     w:Line("TALENTS", "groups", groups, "active", active, "native", NATIVE)
 
@@ -412,6 +434,7 @@ local function WriteTalents(w)
     end
 
     for tab = 1, tabs do
+        Yield()
         w:Line("TREE", "group", active, "tab", tab, "name", GetTalentTabInfo(tab, false, false, NATIVE),
             "points", spentByTab[tab])
         TabTalents(tab, function(index, talentId, rank, maxRank, tier, column, name)
@@ -424,6 +447,7 @@ local function WriteTalents(w)
         w:Line("GLYPH", "group", active, "socket", socket, "type", kind, "spellId", spellId,
             "name", (GetSpellInfo(spellId)))
     end)
+    w.target = nil
 end
 
 local function FirstHeader(wanted)
@@ -470,18 +494,113 @@ local function WriteSkills(w)
     end
 end
 
-local function TooltipLines(slot)
+local DURABILITY = ns.FormatPattern(DURABILITY_TEMPLATE)
+local VOLATILE = ns.FormatPatterns("DURABILITY_TEMPLATE", "ITEM_COOLDOWN_TIME", "ITEM_COOLDOWN_TIME_DAYS",
+    "ITEM_COOLDOWN_TIME_HOURS", "ITEM_COOLDOWN_TIME_MIN", "ITEM_COOLDOWN_TIME_SEC", "ITEM_ENCHANT_TIME_LEFT_SEC",
+    "ITEM_ENCHANT_TIME_LEFT_MIN", "ITEM_ENCHANT_TIME_LEFT_HOURS", "ITEM_ENCHANT_TIME_LEFT_DAYS")
+
+local function Volatile(text)
+    if not text then return false end
+    for _, pattern in ipairs(VOLATILE) do
+        if match(text, pattern) then return true end
+    end
+    return false
+end
+
+local TIP_TRIES = 8
+local tips = { cache = {}, links = nil, temp = { [D.WEAPON_SLOTS[1]] = 1, [D.WEAPON_SLOTS[2]] = 4 } }
+
+local function TempEnchant(slot)
+    local at = tips.temp[slot]
+    if not at then return false end
+    return (select(at, GetWeaponEnchantInfo())) and true or false
+end
+
+function tips.Same(cached, duration, enabled)
+    return cached and cached.links == tips.links and cached.duration == duration and cached.enabled == enabled
+end
+
+function tips.Durable(cached, cur, most)
+    if cached.cur == cur and cached.most == most then
+        return cached.lines, cached.volatile
+    end
+    if not (cur and most and cached.cur and cached.most and next(cached.durability)) then return nil end
+    local text = Clean(format(DURABILITY_TEMPLATE, cur, most))
     local lines = {}
-    local count, left, right = ns.ScanTooltip("SetInventoryItem", "player", slot)
-    for i = 1, count do
+    for n, line in ipairs(cached.lines) do
+        lines[n] = cached.durability[n] and text or line
+    end
+    cached.cur, cached.most, cached.lines = cur, most, lines
+    return lines, cached.volatile
+end
+
+function tips.Parse(raw)
+    local lines, volatile, durability = {}, {}, {}
+    local left, right = raw.left, raw.right
+    local keep = raw.keep
+    for i = 1, raw.count do
         local l, r = Clean(left[i]), Clean(right[i])
+        local text
         if l ~= "" and r ~= "" then
-            lines[#lines + 1] = l .. " / " .. r
+            text = l .. " / " .. r
         elseif l ~= "" or r ~= "" then
-            lines[#lines + 1] = l ~= "" and l or r
+            text = l ~= "" and l or r
+        end
+        if text then
+            lines[#lines + 1] = text
+            local changing = Volatile(left[i])
+            volatile[#lines] = changing or nil
+            if changing then
+                if DURABILITY and r == "" and match(left[i], DURABILITY) and text == l then
+                    durability[#lines] = true
+                else
+                    keep = false
+                end
+            end
         end
     end
-    return lines
+    if keep then
+        tips.cache[raw.slot] = { links = raw.links, cur = raw.cur, most = raw.most, duration = raw.duration,
+            enabled = raw.enabled, lines = lines, volatile = volatile, durability = durability }
+    elseif raw.keep then
+        tips.cache[raw.slot] = nil
+    end
+    return lines, volatile
+end
+
+local function TooltipLines(slot, cache, defer)
+    local keep, cur, most, duration, enabled = cache and tips.links and not TempEnchant(slot), nil, nil, nil, nil
+    if keep then
+        local start
+        cur, most = GetInventoryItemDurability(slot)
+        start, duration, enabled = GetInventoryItemCooldown("player", slot)
+        keep = not (start and start > 0)
+        if keep then
+            local cached = tips.cache[slot]
+            if tips.Same(cached, duration, enabled) then
+                local lines, volatile = tips.Durable(cached, cur, most)
+                if lines then
+                    return lines, volatile
+                end
+            end
+        end
+    end
+    local count, left, right, pending = ns.ScanTooltip("SetInventoryItem", "player", slot)
+    local tries = 0
+    while pending and tries < TIP_TRIES and ns.Jobs.Sliced() do
+        tries = tries + 1
+        ns.Jobs.Pause()
+        count, left, right, pending = ns.ScanTooltip("SetInventoryItem", "player", slot)
+    end
+    if pending then
+        return {}, {}, true
+    end
+    local raw = { slot = slot, count = count, left = left, right = right, keep = keep, links = tips.links, cur = cur,
+        most = most, duration = duration, enabled = enabled }
+    if defer then
+        return nil, nil, false, raw
+    end
+    return tips.Parse(raw)
 end
 
 local function LinkFields(link)
@@ -522,50 +641,95 @@ local function WriteGear(w)
             equipped = equipped + 1
         end
     end
-    gearLinks = links
+    w.links = links
+    local sig = {}
+    for _, slot in ipairs(D.SLOTS) do
+        sig[#sig + 1] = links[slot[1]] or ""
+    end
+    tips.links = concat(sig, "\n")
     w:Line("GEAR", "items", equipped)
     if links[0] then
         WriteAmmo(w, links[0])
     end
+    w:Add("\001items")
+    local dur, tipx = {}, {}
 
     for _, slot in ipairs(D.SLOTS) do
+        Yield()
+        local id = slot[1]
+        if links[id] then
+            local durability, durabilityMax = GetInventoryItemDurability(id)
+            if durability then
+                dur[#dur + 1] = ns.Line("DUR", "slot", id, "durability", durability, "durabilityMax", durabilityMax,
+                    "broken", GetInventoryItemBroken("player", id) and 1 or nil)
+            end
+            local lines, volatile, pending, raw = TooltipLines(id, true, not w.full)
+            if pending then
+                w.tipWait = true
+                tipx[#tipx + 1] = ns.Line("TIPWAIT", "slot", id)
+            elseif raw then
+                tipx[#tipx + 1] = { tips = raw }
+                lines = {}
+            end
+            for n, text in ipairs(lines) do
+                if volatile[n] then
+                    tipx[#tipx + 1] = ns.Line("TIPX", "slot", id, "n", n, "text", text)
+                elseif w.full then
+                    w:Line("TIP", "slot", id, "n", n, "text", text)
+                end
+            end
+        end
+    end
+    for _, line in ipairs(dur) do
+        w:Add(line)
+    end
+    for _, line in ipairs(tipx) do
+        w:Add(line)
+    end
+end
+
+local function WriteItems(w)
+    w.target = "items"
+    for _, slot in ipairs(D.SLOTS) do
+        Yield()
         local id, key = slot[1], slot[2]
-        local link = links[id]
+        local link = GetInventoryItemLink("player", id)
         if not link then
             w:Line("ITEM", "slot", id, "key", key, "id", 0)
         else
             local fields = LinkFields(link)
             local name, _, quality, itemLevel, _, itemType, itemSubType = GetItemInfo(link)
             if not name then
+                w.missing = true
                 name = match(link, "%[(.-)%]")
             end
-            local durability, durabilityMax = GetInventoryItemDurability(id)
-            local broken = GetInventoryItemBroken("player", id)
             w:Line("ITEM", "slot", id, "key", key, "id", fields[1] or 0, "name", name, "quality", quality,
                 "ilvl", itemLevel, "type", itemType, "subType", itemSubType, "enchant", fields[2],
                 "gem1", fields[3], "gem2", fields[4], "gem3", fields[5], "gem4", fields[6], "suffix", fields[7],
-                "unique", fields[8], "linkLevel", fields[9], "durability", durability, "durabilityMax", durabilityMax,
-                "broken", broken and 1 or nil)
-            if full then
-                for n, text in ipairs(TooltipLines(id)) do
-                    w:Line("TIP", "slot", id, "n", n, "text", text)
-                end
-            end
+                "unique", fields[8], "linkLevel", fields[9])
         end
     end
+    w.target = nil
 end
 
 local function WriteItemLinks(w)
     for _, slot in ipairs(D.SLOTS) do
+        Yield()
         local id = slot[1]
         local link = GetInventoryItemLink("player", id)
         if link then
-            w:Add(KV("ITEMLINK", "slot", id, "link", match(link, "(item:[^|]+)") or ""))
+            w:KV("ITEMLINK", "slot", id, "link", match(link, "(item:[^|]+)") or "")
+            local fields
             for socket = 1, 4 do
                 local _, gemLink = GetItemGem(link, socket)
                 local gem = gemLink and tonumber(match(gemLink, "item:(%d+)"))
                 if gem then
-                    w:Add(KV("GEMITEM", "slot", id, "socket", socket, "itemId", gem))
+                    w:KV("GEMITEM", "slot", id, "socket", socket, "itemId", gem)
+                else
+                    fields = fields or LinkFields(link)
+                    if (fields[2 + socket] or 0) ~= 0 then
+                        w.missing = true
+                    end
                 end
             end
         end
@@ -576,8 +740,8 @@ local function WriteReputation(w)
     for _, faction in ipairs(FACTIONS) do
         local name, _, standing, barMin, barMax, barValue = GetFactionInfoByID(faction)
         if name then
-            w:Add(KV("REP", "faction", faction, "standing", standing, "value", barValue, "min", barMin, "max", barMax,
-                "name", name))
+            w:KV("REP", "faction", faction, "standing", standing, "value", barValue, "min", barMin, "max", barMax,
+                "name", name)
         end
     end
 end
@@ -585,15 +749,16 @@ end
 local function WriteTalentLink(w)
     local link = C_Talent and C_Talent.GenerateTalentWebLink and C_Talent.GenerateTalentWebLink(false)
     if link then
-        w:Add(KV("WEB", "talents", link))
+        w:KV("WEB", "talents", link)
     end
 end
 
 local function WriteSpellbook(w)
     Book.Each(function(id, name, rank, tab, index)
+        Yield()
         local _, _, _, cost, _, _, castTime = GetSpellInfo(id)
-        w:Add(KV("SB", "id", id, "name", name, "rank", rank or "", "ct", castTime, "cost", cost, "book", tab,
-            "index", index))
+        w:KV("SB", "id", id, "name", name, "rank", rank or "", "ct", castTime, "cost", cost, "book", tab,
+            "index", index)
     end)
 end
 
@@ -604,13 +769,9 @@ local SECTIONS = {
     { "stats", WriteStats },
     { "precision_stats", WriteRawStats },
     { "auras", WriteAuras },
-    { "talents", WriteTalents },
-    { "skills", WriteSkills, fullOnly = true },
+    { "talents", function(w) w:Add("\001talents") end },
     { "gear", WriteGear },
-    { "itemlinks", WriteItemLinks, fullOnly = true },
     { "reputation", WriteReputation },
-    { "web", WriteTalentLink, fullOnly = true },
-    { "spellbook", WriteSpellbook, fullOnly = true },
 }
 
 local STATIC_PART = { TIP = "gear", ITEMLINK = "gear", GEMITEM = "gear", SB = "book", SKILL = "book", WEB = "book" }
@@ -628,61 +789,85 @@ local function PlayerAuras(query)
             debuffType = debuffType,
             duration = floor((duration or 0) + 0.5),
             caster = caster,
+            casterGuid = caster and UnitGUID(caster) or nil,
             spellId = spellId or 0,
         }
     end
     return list
 end
 
-function Snapshot.Build(withStatic)
-    auras = { buffs = PlayerAuras(UnitBuff), debuffs = PlayerAuras(UnitDebuff) }
-    full = withStatic and true or false
-    Snapshot.talentsMatch = nil
+Snapshot.TooltipLines = TooltipLines
 
-    local w = setmetatable({ lines = {} }, Writer)
-    for _, section in ipairs(SECTIONS) do
-        if full or not section.fullOnly then
-            local before = #w.lines
-            local ok, err = pcall(section[2], w)
-            if not ok then
-                w:Line("ERROR", "section", section[1], "text", err)
+function Writer.Render(list, keep)
+    local out = {}
+    for i = 1, #list do
+        Yield()
+        local e = list[i]
+        local raw = type(e) == "table" and e.tips
+        if raw then
+            if not keep or keep("TIPX") then
+                local lines, volatile = tips.Parse(raw)
+                for n, text in ipairs(lines) do
+                    if volatile[n] then
+                        out[#out + 1] = ns.Text(ns.Line("TIPX", "slot", raw.slot, "n", n, "text", text))
+                    end
+                end
             end
-            if before > 0 and #w.lines > before then
-                tinsert(w.lines, before + 1, "")
-            end
+        elseif not keep or keep(Writer.Tag(e)) then
+            out[#out + 1] = Writer.Text(e)
         end
     end
+    return out
+end
 
-    local parts = { dyn = {}, gear = {}, book = {} }
-    for _, line in ipairs(w.lines) do
-        local tag = line ~= "" and STATIC_PART[match(line, "^[^;]*")] or "dyn"
-        local part = parts[tag]
-        part[#part + 1] = line
+function Writer.Texts(list, keep)
+    return concat(Writer.Render(list, keep), "\n")
+end
+
+local function Capture()
+    local w = NewWriter()
+    w.auras = { buffs = PlayerAuras(UnitBuff), debuffs = PlayerAuras(UnitDebuff) }
+    for _, section in ipairs(SECTIONS) do
+        Yield()
+        w.target = nil
+        local ok, err = Call(section[2], w)
+        w.target = nil
+        if not ok then
+            w:Line("ERROR", "section", section[1], "text", err)
+        end
     end
-    local dyn = concat(parts.dyn, "\n")
-    if not full then return dyn end
-    return dyn, concat(parts.gear, "\n"), concat(parts.book, "\n")
+    w.at = GetTime()
+    return w
 end
 
 local function Collect(part, ...)
-    local w = setmetatable({ lines = {} }, Writer)
-    local wasFull = full
-    full = true
+    local w = NewWriter()
+    w.full = true
     for i = 1, select("#", ...) do
         select(i, ...)(w)
     end
-    full = wasFull
-    local out = {}
-    for _, line in ipairs(w.lines) do
-        if STATIC_PART[match(line, "^[^;]*")] == part then
-            out[#out + 1] = line
+    return Writer.Texts(w.lines, function(tag) return STATIC_PART[tag] == part end), w.tipWait, w.missing
+end
+
+local diffBase = setmetatable({}, { __mode = "k" })
+local ONE = byte("1")
+local SNAP_END = "SNAPEND"
+
+local function Lines(text)
+    local list, n = {}, 0
+    for line in gmatchLines(text) do
+        n = n + 1
+        list[n] = line
+        if n % 64 == 0 then
+            Yield()
         end
     end
-    return concat(out, "\n")
+    return list
 end
 
 local function GearStatic()
-    return Collect("gear", WriteGear, WriteItemLinks)
+    local text = Collect("gear", WriteGear, WriteItemLinks)
+    return text
 end
 
 local function ItemLinks()
@@ -714,6 +899,7 @@ function Book.Each(visit)
     for tab = 1, GetNumSpellTabs() do
         local _, _, offset, count = GetSpellTabInfo(tab)
         for index = offset + 1, offset + count do
+            Yield()
             local name, rank = GetSpellName(index, "spell")
             local link = GetSpellLink(index, "spell")
             local id = link and tonumber(match(link, "spell:(%d+)"))
@@ -750,10 +936,16 @@ function Book.Build()
     local refs = D.CLASS[class] or {}
     local gcd, gcdIndex = Resolve(refs.gcd, indexOf, highest)
     local melee, meleeIndex = Resolve(refs.melee, indexOf, highest)
+    local spells = {}
+    for _, id in pairs(highest) do
+        spells[#spells + 1] = id
+    end
+    table.sort(spells)
     return {
         names = names,
         index = indexOf,
         highest = highest,
+        spells = spells,
         gcd = gcd,
         gcdIndex = gcdIndex,
         melee = melee,
@@ -764,9 +956,18 @@ end
 local CACHE_FRESH = 60
 
 local snap = {}
-local staticDirty, dynDirty, bookDirty = true, true, true
+local dynDirty, bookDirty = true, true
+local gen, staticGen = 0, 0
 local book
 local onChange
+local part = {
+    texts = {},
+    version = {},
+    dirty = { talents = true, items = true, gear = true, book = true },
+    missing = {},
+    order = { "talents", "items", "gear", "book" },
+}
+local specSeen = {}
 
 local SHEET_UNIT = {
     "UNIT_AURA", "UNIT_STATS", "UNIT_ATTACK_POWER", "UNIT_RANGED_ATTACK_POWER", "UNIT_ATTACK_SPEED", "UNIT_RANGEDDAMAGE",
@@ -774,11 +975,25 @@ local SHEET_UNIT = {
 }
 local SHEET_PLAYER = { COMBAT_RATING_UPDATE = true, PLAYER_DAMAGE_DONE_MODS = true }
 
-function Cache.Changed()
-    changedAt = GetTime()
+local function Held(fn)
+    return Cache.Held ~= nil and Cache.Held() and Cache.Defer(fn)
+end
+
+function Cache.Changed(why, at)
+    at = at or GetTime()
+    if Cache.Held ~= nil and Cache.Held() then
+        Cache.Defer(function() Cache.Changed(why, at) end)
+        return
+    end
+    changedAt = at
+    changedWhy = why or changedWhy
     dynDirty = true
+    gen = gen + 1
     if onChange then
         onChange()
+    end
+    if Cache.Retake then
+        Cache.Retake(why)
     end
 end
 
@@ -808,7 +1023,7 @@ local function SheetListen(on)
     end
 end
 
-sheet:SetScript("OnEvent", function(_, event, unit)
+ns.OnEvent(sheet, function(_, event, unit)
     if event == "PLAYER_REGEN_DISABLED" then
         SheetListen(false)
     elseif event == "PLAYER_REGEN_ENABLED" or event == "PLAYER_ENTERING_WORLD" then
@@ -837,27 +1052,131 @@ local function AuraSignature()
     return concat(ids, ",")
 end
 
+function part.Build(name)
+    local w = NewWriter()
+    if name == "talents" then
+        WriteTalents(w)
+        return { Writer.Texts(w.talents) }
+    elseif name == "items" then
+        WriteItems(w)
+        return { Writer.Texts(w.items), nil, w.missing }
+    elseif name == "gear" then
+        return { Collect("gear", WriteGear, WriteItemLinks) }
+    end
+    return { Collect("book", WriteSkills, WriteTalentLink, WriteSpellbook) }
+end
+
+function part.Get(name)
+    while part.dirty[name] do
+        local g = gen
+        local ok, built = Call(part.Build, name)
+        local text, wait
+        if ok then
+            text, wait = built[1], built[2]
+            part.missing[name] = built[3] and true or nil
+        else
+            text = Writer.Text({ v = true, n = 4, "ERROR", "section", name, "text", built })
+        end
+        if g >= (part.version[name] or -1) then
+            part.texts[name], part.version[name] = text, g
+            if gen == g then
+                part.dirty[name] = wait or false
+                break
+            end
+        end
+    end
+    return part.texts[name]
+end
+
+local function Refresh()
+    Cache.Book()
+    for _, name in ipairs(part.order) do
+        part.Get(name)
+    end
+    part.job = nil
+end
+
+local function SpecKey()
+    local groups, active = TalentGroups()
+    local key = { active, GetUnspentTalentPoints(false, false, NATIVE) or 0, concat(TabPoints(), "/") }
+    if C_Talent and C_Talent.GetTalentGroupPointSpent then
+        for group = 1, groups do
+            local a, b, c = C_Talent.GetTalentGroupPointSpent(group)
+            key[#key + 1] = tostring(a) .. "/" .. tostring(b) .. "/" .. tostring(c)
+        end
+    end
+    return concat(key, ":")
+end
+
+function Snapshot.SpecMoved(owner)
+    local key = SpecKey()
+    if specSeen[owner] == key then return false end
+    specSeen[owner] = key
+    return true
+end
+
+function Cache.Warm()
+    Refresh()
+    local key = SpecKey()
+    specSeen.session, specSeen.clean = key, key
+end
+
+function part.Schedule()
+    if not part.job then
+        part.job = ns.Jobs.Add("parts", Refresh)
+    end
+end
+
 function Cache.MarkAll()
-    staticDirty, dynDirty, bookDirty = true, true, true
+    if Held(Cache.MarkAll) then return end
+    dynDirty, bookDirty = true, true
+    for name in pairs(part.dirty) do
+        part.dirty[name] = true
+    end
+    gen, staticGen = gen + 1, staticGen + 1
+    part.Schedule()
 end
 
 function Cache.MarkDynamic()
+    if Held(Cache.MarkDynamic) then return end
     dynDirty = true
+    gen = gen + 1
+end
+
+function Cache.MarkGear()
+    if Held(Cache.MarkGear) then return end
+    part.dirty.items, part.dirty.gear = true, true
+    gen, staticGen = gen + 1, staticGen + 1
+    part.Schedule()
+end
+
+function Cache.ItemInfo()
+    if part.dirty.items or part.dirty.gear or part.missing.items or part.missing.gear then
+        Cache.MarkGear()
+    end
 end
 
 function Cache.MarkBook()
+    if Held(Cache.MarkBook) then return end
     bookDirty = true
+    gen = gen + 1
+    part.Schedule()
 end
 
+Cache.Refresh = part.Schedule
+
 function Cache.StaticDirty()
-    return staticDirty
+    return staticGen ~= snap.staticGen
 end
 
 function Cache.Book()
     if bookDirty or not book then
+        local g = gen
         book = Book.Build()
         ns.Recorder.SetBook(book)
-        bookDirty = false
+        if gen == g then
+            bookDirty = false
+        end
     end
     return book
 end
@@ -866,65 +1185,388 @@ function Cache.LastBook()
     return book
 end
 
+local function Old()
+    return not snap.at or GetTime() - snap.at >= CACHE_FRESH
+end
+
 function Cache.Stale()
-    return staticDirty or dynDirty or not snap.at or GetTime() - snap.at >= CACHE_FRESH
+    return staticGen ~= snap.staticGen or dynDirty or Old()
 end
 
 function Cache.State()
-    local stale = staticDirty or not snap.dyn or not snap.at or GetTime() - snap.at >= CACHE_FRESH
+    local stale = staticGen ~= snap.staticGen or Old()
     return stale, not stale and dynDirty
 end
 
-function Cache.Take()
-    if ns.InCombat() then return snap.dyn and snap or nil end
+local function Shot(sig)
+    local g = gen
+    local texts = {}
+    for name, text in pairs(part.texts) do
+        if not part.dirty[name] then
+            texts[name] = text
+        end
+    end
+    local w = Capture()
+    return { w = w, at = w.at, links = w.links, sig = sig, staticGen = staticGen, texts = texts }, g
+end
+
+function Cache.Take(calm)
+    if ns.InCombat() and not calm then return snap.at and snap or nil end
     local sig = AuraSignature()
     if sig ~= snap.sig then
         dynDirty = true
     end
-    if staticDirty or not snap.book then
-        snap.dyn, snap.gear, snap.book = Snapshot.Build(true)
-        staticDirty = false
-    elseif Cache.Stale() then
-        snap.dyn = Snapshot.Build(false)
-    else
-        return snap
+    if not Cache.Stale() then return snap end
+    local shot, g = Shot(sig)
+    snap = shot
+    if gen == g then
+        dynDirty = false
     end
-    snap.links = gearLinks
-    snap.at = GetTime()
-    snap.sig = sig
-    dynDirty = false
     return snap
 end
 
 function Cache.Copy()
-    if not snap.dyn then return nil end
-    return { dyn = snap.dyn, gear = snap.gear, book = snap.book, at = snap.at, links = snap.links }
+    return snap.at and snap or nil
 end
 
-function Cache.Write(parts, guid)
-    if not parts then return end
-    local out = { parts.dyn }
-    if parts.gear and parts.gear ~= "" then
-        out[#out + 1] = "STATIC;id=" .. Store.Static(guid .. ":gear", parts.gear)
+local function ShotLines(shot)
+    local lines = shot.lines
+    if not lines then
+        lines = Writer.Render(shot.w.lines)
+        shot.lines, shot.w = lines, nil
     end
-    if parts.book and parts.book ~= "" then
-        out[#out + 1] = "STATIC;id=" .. Store.Static(guid .. ":book", parts.book)
+    return lines
+end
+
+function Cache.Render(shot)
+    if shot then
+        ShotLines(shot)
     end
-    Store.WriteChunk(concat(out, "\n"))
+end
+
+local function Resolve(shot, guid, withStatic)
+    local texts = {}
+    for _, name in ipairs(part.order) do
+        if withStatic or name == "talents" or name == "items" then
+            texts[name] = shot.texts[name] or part.Get(name)
+        end
+    end
+    local list = ShotLines(shot)
+    local out = {}
+    for i = 1, #list do
+        local line = list[i]
+        if line == "\001talents" then
+            out[i] = "STATIC;id=" .. Store.Static(guid .. ":talents", texts.talents or "")
+        elseif line == "\001items" then
+            out[i] = "STATIC;id=" .. Store.Static(guid .. ":items", texts.items or "")
+        else
+            out[i] = line
+        end
+    end
+    if withStatic then
+        if texts.gear and texts.gear ~= "" then
+            out[#out + 1] = "STATIC;id=" .. Store.Static(guid .. ":gear", texts.gear)
+        end
+        if texts.book and texts.book ~= "" then
+            out[#out + 1] = "STATIC;id=" .. Store.Static(guid .. ":book", texts.book)
+        end
+    end
+    return out
+end
+
+local function BaseOf(session)
+    local base = diffBase[session]
+    if base then return base end
+    local first = session.chunks and session.chunks[1]
+    if type(first) ~= "string" or sub(first, 1, 9) ~= "SNAPSHOT;" then return nil end
+    local lines = Lines(first)
+    if lines[#lines] ~= SNAP_END then return nil end
+    base = {}
+    for i = 2, #lines - 1 do
+        base[#base + 1] = lines[i]
+    end
+    diffBase[session] = base
+    return base
+end
+
+local function Diff(base, lines)
+    local n, m = #base, #lines
+    local head = 0
+    while head < n and head < m and base[head + 1] == lines[head + 1] do
+        head = head + 1
+        if head % 128 == 0 then
+            Yield()
+        end
+    end
+    local tail = 0
+    while tail < n - head and tail < m - head and base[n - tail] == lines[m - tail] do
+        tail = tail + 1
+        if tail % 128 == 0 then
+            Yield()
+        end
+    end
+    local ops = {}
+    local function Keep(count)
+        if count > 0 then
+            ops[#ops + 1] = "=" .. ns.Hex(count)
+        end
+    end
+    local function Skip(count)
+        if count > 0 then
+            ops[#ops + 1] = "-" .. ns.Hex(count)
+        end
+    end
+    Keep(head)
+    local a, b = n - head - tail, m - head - tail
+    if a * b > 250000 then
+        Skip(a)
+        for j = 1, b do
+            ops[#ops + 1] = lines[head + j]
+        end
+    elseif a > 0 or b > 0 then
+        local cur, nxt, mark, rows = {}, {}, {}, {}
+        for i = a, 0, -1 do
+            Yield()
+            for j = b, 0, -1 do
+                local v
+                if i == a or j == b then
+                    v = 0
+                elseif base[head + i + 1] == lines[head + j + 1] then
+                    v = nxt[j + 1] + 1
+                    mark[j + 1] = "="
+                else
+                    local x, y = nxt[j], cur[j + 1]
+                    if y >= x then
+                        v = y
+                        mark[j + 1] = "1"
+                    else
+                        v = x
+                        mark[j + 1] = "0"
+                    end
+                end
+                cur[j] = v
+            end
+            if i < a then
+                rows[i] = concat(mark, "", 1, b)
+            end
+            cur, nxt = nxt, cur
+        end
+        local i, j = 0, 0
+        local keep, skip = 0, 0
+        while i < a or j < b do
+            if i < a and j < b and base[head + i + 1] == lines[head + j + 1] then
+                Skip(skip)
+                skip = 0
+                keep = keep + 1
+                i, j = i + 1, j + 1
+            elseif j < b and (i == a or byte(rows[i], j + 1) == ONE) then
+                Keep(keep)
+                keep = 0
+                Skip(skip)
+                skip = 0
+                ops[#ops + 1] = lines[head + j + 1]
+                j = j + 1
+            else
+                Keep(keep)
+                keep = 0
+                skip = skip + 1
+                i = i + 1
+            end
+        end
+        Keep(keep)
+        Skip(skip)
+    end
+    Keep(tail)
+    return ops
+end
+
+local function Block(head, lines, base)
+    local out
+    if base then
+        out = { head .. ";diff=1" }
+        for _, op in ipairs(Diff(base, lines)) do
+            out[#out + 1] = op
+        end
+    else
+        out = { head }
+        for _, line in ipairs(lines) do
+            out[#out + 1] = line
+        end
+    end
+    out[#out + 1] = SNAP_END
+    return concat(out, "\n")
+end
+
+function Cache.Write(shot, guid, slot)
+    local lines = Resolve(shot, guid, true)
+    local head = table.remove(lines, 1)
+    local cur = Store.Current()
+    if cur then
+        diffBase[cur] = lines
+    end
+    Store.Fill(slot, Block(head, lines))
+end
+
+local function AuraIds(lines)
+    local ids = {}
+    for _, line in ipairs(lines) do
+        local id = match(line, "^BUFF;.-;spellId=(%d+)") or match(line, "^DEBUFF;.-;spellId=(%d+)")
+        if id then
+            ids[id] = true
+        end
+    end
+    return ids
+end
+
+local function AuraDelta(old, new)
+    local before, after = AuraIds(old), AuraIds(new)
+    local add, del = {}, {}
+    for id in pairs(after) do
+        if not before[id] then add[#add + 1] = id end
+    end
+    for id in pairs(before) do
+        if not after[id] then del[#del + 1] = id end
+    end
+    table.sort(add)
+    table.sort(del)
+    return KV("AURAD", "add", #add > 0 and concat(add, ",") or nil, "del", #del > 0 and concat(del, ",") or nil)
+end
+
+local post
+local RETAKE_QUIET = 1.75
+local RETAKE_WINDOW = 15
+
+local function AfterText(closed, extra, appendix)
+    local rebuilt = staticGen ~= snap.staticGen
+    local sig = AuraSignature()
+    local shot, g = Shot(sig)
+    if not extra then
+        snap = shot
+        if gen == g then
+            dynDirty = false
+        end
+    end
+    local lines = Resolve(shot, closed.player or UnitGUID("player"), rebuilt)
+    local head = table.remove(lines, 1) .. (extra or "")
+    if appendix then
+        lines[#lines + 1] = appendix(lines)
+    end
+    return Block(head, lines, BaseOf(closed)), lines
+end
+
+local retakeTimer
+local function RetakeNow()
+    if Held(RetakeNow) then return end
+    if post then
+        ns.Jobs.Finish(post.job)
+    end
+    if not post or ns.InCombat() or ns.Recorder.Active() then return end
+    if GetTime() - post.at > RETAKE_WINDOW then
+        post = nil
+        return
+    end
+    if GetTime() - changedAt < RETAKE_QUIET then
+        retakeTimer.Start(RETAKE_QUIET - (GetTime() - changedAt) + 0.01)
+        return
+    end
+    local old = post.lines
+    post.retakes = post.retakes + 1
+    local why = post.why or "change"
+    local text, lines = AfterText(post.session, ";retakes=" .. post.retakes .. ";why=" .. why, function(new)
+        return AuraDelta(old, new)
+    end)
+    if Store.ReplaceChunk(post.session, post.index, text) then
+        post.lines = lines
+        post.why = nil
+    else
+        post = nil
+    end
+end
+retakeTimer = ns.NewTimer(function()
+    ns.Jobs.Add("retake", function()
+        local ok, err = ns.Jobs.Call(RetakeNow)
+        if not ok then
+            ns.Recorder.Fail("retake", err)
+        end
+    end)
+end)
+
+function Cache.Retake(why)
+    if not post or ns.Recorder.Active() then return end
+    if GetTime() - post.at > RETAKE_WINDOW then
+        post = nil
+        return
+    end
+    post.why = post.why or why or "change"
+    retakeTimer.Start(RETAKE_QUIET)
 end
 
 function Cache.After(closed)
-    local dyn
-    if staticDirty or not snap.book then
-        dyn, snap.gear, snap.book = Snapshot.Build(true)
-        staticDirty = false
-    else
-        dyn = Snapshot.Build(false)
+    local rebuilt = staticGen ~= snap.staticGen
+    local shot, g = Shot(AuraSignature())
+    snap = shot
+    if gen == g then
+        dynDirty = false
     end
-    Store.Append(closed, dyn)
-    snap.dyn, snap.links, snap.at, snap.sig = dyn, gearLinks, GetTime(), AuraSignature()
-    dynDirty = false
+    Store.Append(closed, "")
+    local entry = { session = closed, index = Store.ChunkCount(closed), at = GetTime(), retakes = 0 }
+    post = entry
+    entry.job = ns.Jobs.Add("post", function()
+        local ok, err = Call(function()
+            local lines = Resolve(shot, closed.player or UnitGUID("player"), rebuilt)
+            local head = table.remove(lines, 1)
+            local text = Block(head, lines, BaseOf(closed))
+            if Store.Holds(closed) then
+                Store.ReplaceChunk(closed, entry.index, text)
+            end
+            entry.lines = lines
+        end)
+        if not ok then
+            ns.Recorder.Fail("post", err)
+        end
+    end)
 end
+
+function Cache.Posted()
+    if post then
+        ns.Jobs.Finish(post.job)
+    end
+end
+
+local inStreamTimer
+local inStreamWhy
+
+local function InStreamTake(why, cur, t)
+    local shot = Shot()
+    if not ns.Recorder.Active() or Store.Current() ~= cur then return end
+    local lines = Resolve(shot, cur.player or UnitGUID("player"), false)
+    local head = table.remove(lines, 1) .. ";t=" .. t .. ";why=" .. (why or "")
+    local text = Block(head, lines, BaseOf(cur))
+    if ns.Recorder.Active() and Store.Current() == cur then
+        ns.Stream.RawLine(text)
+    end
+end
+
+inStreamTimer = ns.NewTimer(function()
+    local why = inStreamWhy
+    inStreamWhy = nil
+    if not ns.Recorder.Active() then return end
+    local cur = Store.Current()
+    if not cur then return end
+    local t = ns.Recorder.Now()
+    ns.Jobs.Add("snap", function()
+        local ok, err = ns.Jobs.Call(InStreamTake, why, cur, t)
+        if not ok then
+            ns.Recorder.Fail("snap", err)
+        end
+    end, true)
+end)
+
+function Cache.InStream(why)
+    inStreamWhy = why
+    inStreamTimer.Start(2)
+end
+
 
 local MOD_SPELL = 382349
 
@@ -988,7 +1630,7 @@ local function CountT4()
 end
 
 local function ModifierLine(where, mod, dtMs)
-    return KV("MOD", "spellId", mod and mod.spellId or MOD_SPELL, "present", mod and 1 or 0,
+    return ns.Line("MOD", "spellId", mod and mod.spellId or MOD_SPELL, "present", mod and 1 or 0,
         "value", mod and mod.value, "text", mod and mod.text, "where", where, "t4", CountT4(),
         "time", ns.Stamp(), "gt", format("%.3f", GetTime()), "dtMs", dtMs)
 end
@@ -1295,11 +1937,23 @@ local function Body(scan, guid, dead)
             Put(out, "res" .. school, Join(base, total, pos, neg))
         end
     end
+    Put(out, "place", (select(2, GetInstanceInfo())))
+    local durability = {}
+    for slot = 1, 19 do
+        local cur, most = GetInventoryItemDurability(slot)
+        if cur and most then
+            durability[#durability + 1] = slot .. ":" .. cur .. ":" .. most
+        end
+    end
+    Put(out, "dur", List(durability))
     return KV("", unpack(out))
 end
 
 local function Settled(text)
     text = gsub(text, ";hpcur=[^;]*", "")
+    text = gsub(text, ";place=[^;]*", "")
+    text = gsub(text, ";dur=[^;]*", "")
+
     return (gsub(text, ";([pn]a=)([^;]*)", function(field, list)
         local kept = {}
         for token in gmatch(list, "[^,]+") do
@@ -1353,6 +2007,7 @@ local function Take()
         deferred = true
         return
     end
+    local g0 = gen
     local scan = {}
     local wait, left = Refusal(scan)
     if wait then
@@ -1362,12 +2017,21 @@ local function Take()
         end
         return
     end
+    ns.Jobs.Fresh()
+    if gen ~= g0 or InCombat() then return end
+    if Busy() then
+        deferred = true
+        return
+    end
     local guid = UnitGUID("player")
     local body = Body(scan, guid)
     local last = Store.LastClean()
     local at = last and find(last, ";lv=", 1, true)
     if at and Settled(last:sub(at)) == Settled(body) then return end
-    local head = KV("CLEAN", "at", time(), "g", GearRef(guid), "b", BookRef(guid))
+    local gear = GearRef(guid)
+    local book = BookRef(guid)
+    if gen ~= g0 then return end
+    local head = KV("CLEAN", "at", time(), "g", gear, "b", book)
     Store.AddClean(head .. body, Player())
     ns.Button.Refresh()
     ns.Panel.Refresh()
@@ -1380,9 +2044,21 @@ local function Run(where, fn, ...)
     ns.SayError()
 end
 
-timer = ns.NewTimer(function()
-    Run("clean", Take)
-end)
+local cleaning
+
+local function CleanJob()
+    if cleaning then return end
+    cleaning = ns.Jobs.Add("clean", function()
+        cleaning = nil
+        local ok, err = ns.Jobs.Call(Take)
+        if not ok then
+            Store.AddError(KV("ERROR", "time", ns.Stamp(), "where", "clean", "text", tostring(err)))
+            ns.SayError()
+        end
+    end)
+end
+
+timer = ns.NewTimer(CleanJob)
 
 local Jobs = ns.Jobs
 local deadAt, deadTaken, deadTries, deadGen = nil, false, 0, 0
@@ -1419,7 +2095,7 @@ local function DeadTake(gen, from)
         end
     end
     local body = Body(scan, UnitGUID("player"), true)
-    Store.Write(KV("DEAD", "t", t, "calm", calm, "ghost", UnitIsGhost("player") and 1 or nil) .. body)
+    ns.Stream.RawLine(KV("DEAD", "t", t, "calm", calm, "ghost", UnitIsGhost("player") and 1 or nil) .. body)
     deadAt = nil
 end
 
@@ -1512,7 +2188,11 @@ end
 
 frame.CHARACTER_POINTS_CHANGED = frame.PLAYER_EQUIPMENT_CHANGED
 frame.PLAYER_TALENT_UPDATE = frame.PLAYER_EQUIPMENT_CHANGED
-frame.PLAYER_TALENT_UPDATE_EX = frame.PLAYER_EQUIPMENT_CHANGED
+function frame:PLAYER_TALENT_UPDATE_EX()
+    if Snapshot.SpecMoved("clean") then
+        Touch(SETTLE)
+    end
+end
 frame.PLAYER_TALENT_ACTIVE_GROUP_CHANGED = frame.PLAYER_EQUIPMENT_CHANGED
 frame.GLYPH_ADDED = frame.PLAYER_EQUIPMENT_CHANGED
 frame.GLYPH_REMOVED = frame.PLAYER_EQUIPMENT_CHANGED
@@ -1567,7 +2247,7 @@ frame.PLAYER_UNGHOST = frame.PLAYER_ALIVE
 
 frame.SKILL_LINES_CHANGED = frame.SPELLS_CHANGED
 
-frame:SetScript("OnEvent", function(self, event, ...)
+ns.OnEvent(frame, function(self, event, ...)
     local talent = TALENT_EVENT[event]
     if talent then
         talentSeen[talent] = talentSeen[talent] + 1
@@ -1605,7 +2285,7 @@ function CleanStats.Resume()
     if left > 0 then
         timer.Start(left)
     else
-        Run("clean", Take)
+        CleanJob()
     end
 end
 

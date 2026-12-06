@@ -1,8 +1,9 @@
-local addonName, ns = ...
+local _, ns = ...
 
-ns.VERSION = "1.0.4"
-ns.FORMAT = 6
-ns.SCHEMA = 10
+ns.VERSION = "1.1.0"
+ns.FORMAT = 7
+ns.SCHEMA = 11
+ns.loadStart = debugprofilestop()
 
 local floor, format, gsub, match = math.floor, string.format, string.gsub, string.match
 local concat = table.concat
@@ -42,16 +43,49 @@ function ns.ItemId(slot)
     return link and tonumber(match(link, "item:(%d+)"))
 end
 
-function ns.AddonKB()
-    if ns.InCombat() then return nil end
-    UpdateAddOnMemoryUsage()
-    return tonumber(GetAddOnMemoryUsage(addonName))
-end
-
 local ESCAPE = { ["%"] = "%25", [";"] = "%3B", ["="] = "%3D", ["|"] = "%7C", ["\n"] = "%0A", ["\r"] = "%0D" }
 
 local function Escape(value)
     if value == nil then return "" end
+    return (gsub(tostring(value), "[%%;=|\r\n]", ESCAPE))
+end
+
+local HUGE = math.huge
+local SAFE = 9007199254740991
+
+local HEX_KEEP = 4096
+local hexOf = {}
+
+local function Hex(n)
+    local text = hexOf[n]
+    if text then return text end
+    if n == floor(n) and n >= 0 and n < 2147483648 then
+        text = format("%x", n)
+        if n < HEX_KEEP then
+            hexOf[n] = text
+        end
+        return text
+    end
+    if n ~= floor(n) or n ~= n or n == HUGE or n == -HUGE or n > SAFE or n < -SAFE then
+        return "#" .. format("%.17g", n)
+    end
+    if n < 0 then
+        return "-" .. Hex(-n)
+    end
+    if n < 2147483648 then
+        return format("%x", n)
+    end
+    return Hex(floor(n / 65536)) .. format("%04x", n % 65536)
+end
+
+local function HexOr(n)
+    if n == nil then return "" end
+    return Hex(n)
+end
+
+local function Esc(value)
+    if value == nil then return "" end
+    if value == "" then return "%-" end
     return (gsub(tostring(value), "[%%;=|\r\n]", ESCAPE))
 end
 
@@ -82,8 +116,17 @@ local function KV(tag, ...)
     return concat(parts, ";")
 end
 
+local function Line(tag, ...)
+    return { n = select("#", ...), tag, ... }
+end
+
+local function Text(line)
+    if type(line) == "string" then return line end
+    return KV(line[1], unpack(line, 2, line.n + 1))
+end
+
 local function ProbeLine(key, value)
-    return KV("PROBE", "key", key, "value", value)
+    return Line("PROBE", "key", key, "value", value)
 end
 
 local function TimeZone(epoch)
@@ -98,7 +141,7 @@ end
 local function SyncLine(kind, cleu, gt)
     local epoch = time()
     local tz, dst = TimeZone(epoch)
-    return KV("SYNC", "kind", kind, "epoch", epoch, "local", date("%Y-%m-%d %H:%M:%S", epoch), "tz", tz, "dst", dst,
+    return Line("SYNC", "kind", kind, "epoch", epoch, "local", date("%Y-%m-%d %H:%M:%S", epoch), "tz", tz, "dst", dst,
         "gt", format("%.3f", gt or GetTime()), "cleu", cleu and format("%.3f", cleu) or nil,
         "srv", GetServerTime and GetServerTime(), "fps", floor(GetFramerate() + 0.5))
 end
@@ -126,9 +169,14 @@ local function Stamp()
     return date("%Y-%m-%d %H:%M:%S")
 end
 
-ns.Escape = Escape
+ns.Hex = Hex
+ns.HexOf = hexOf
+ns.HexOr = HexOr
+ns.Esc = Esc
 ns.NumberText = NumberText
 ns.KV = KV
+ns.Line = Line
+ns.Text = Text
 ns.ProbeLine = ProbeLine
 ns.SyncLine = SyncLine
 ns.Stamp = Stamp
@@ -149,6 +197,9 @@ end
 function ns.FightName(entry)
     if entry.mode == "boss" then
         return entry.boss or "Босс"
+    end
+    if entry.mode == "trash" then
+        return "Треш"
     end
     local guid = entry.target
     if type(guid) == "string" and ns.Data.DUMMY_ENTRY[ns.Target.Entry(guid)] then
@@ -189,6 +240,78 @@ function ns.ShortDate(stamp)
     return format("%s.%s %s:%s", day, month, hour, minute)
 end
 
+local used, depth, enteredAt = 0, 0, 0
+local phase, phaseAt
+
+local function Enter(update)
+    local at = debugprofilestop()
+    if depth == 0 then
+        local now = GetTime()
+        if update then
+            if phase == "update" and now ~= phaseAt then
+                used = 0
+            end
+            phase = "update"
+        else
+            if phase ~= "event" or now ~= phaseAt then
+                used = 0
+            end
+            phase = "event"
+        end
+        phaseAt, enteredAt = now, at
+    end
+    depth = depth + 1
+    return at
+end
+
+local function Leave(at)
+    local stop = debugprofilestop()
+    if depth > 0 then
+        depth = depth - 1
+        if depth == 0 then
+            used = used + stop - enteredAt
+        end
+    end
+    return stop - at
+end
+
+local function Guarded(update, fn, ...)
+    local at = Enter(update)
+    local ok, err = pcall(fn, ...)
+    Leave(at)
+    if not ok then
+        error(err, 0)
+    end
+end
+
+ns.Enter, ns.Leave = Enter, Leave
+
+function ns.FrameLeft(cap)
+    local spent = used
+    if depth > 0 then
+        spent = spent + debugprofilestop() - enteredAt
+    end
+    return cap - spent
+end
+
+function ns.OnEvent(frame, fn)
+    frame:SetScript("OnEvent", function(...)
+        Guarded(false, fn, ...)
+    end)
+end
+
+function ns.Script(frame, script, fn)
+    if not fn then
+        frame:SetScript(script, nil)
+        return
+    end
+    local update = script == "OnUpdate"
+    frame:SetScript(script, function(...)
+        Guarded(update, fn, ...)
+    end)
+end
+
+
 function ns.NewTimer(callback)
     local frame = CreateFrame("Frame")
     local slots, current, firing = {}, nil, nil
@@ -208,8 +331,13 @@ function ns.NewTimer(callback)
         timer.running = false
         timer.lagMs = ns.MsSince(startedAt + wanted)
         firing = slot
-        callback()
+        local at = Enter(true)
+        local ok, err = pcall(callback)
+        Leave(at)
         firing = nil
+        if not ok then
+            error(err, 0)
+        end
     end
 
     local function OnUpdate(self, elapsed)
@@ -233,7 +361,7 @@ function ns.NewTimer(callback)
         local slot = current
         current = nil
         if not slot then return end
-        if not native then
+        if slot == frame then
             frame:SetScript("OnUpdate", nil)
         elseif slot ~= firing and slot.group:IsPlaying() then
             slot.group:Stop()
@@ -244,7 +372,7 @@ function ns.NewTimer(callback)
         timer.Stop()
         timer.running = true
         startedAt, wanted = GetTime(), seconds
-        if native then
+        if native and seconds > 0 then
             local slot = slots[1] ~= firing and slots[1] or slots[2]
             slot.anim:SetDuration(seconds)
             current = slot
@@ -275,7 +403,7 @@ function ns.ScanTooltip(method, ...)
         right[i] = _G["SirusMythicLogScannerTextRight" .. i]:GetText()
     end
     scanner:Hide()
-    return count, left, right
+    return count, left, right, RETRIEVING_ITEM_INFO ~= nil and left[1] == RETRIEVING_ITEM_INFO
 end
 
 local lines, texts = {}, {}

@@ -7,15 +7,22 @@ local create, resume, yield, status, running = coroutine.create, coroutine.resum
     coroutine.running
 local debugprofilestop = debugprofilestop
 local tinsert, tremove = table.insert, table.remove
-local max = math.max
+local max, min = math.max, math.min
 
-Jobs.BUDGET = 1
+Jobs.BUDGET = 0.5
+Jobs.FRAME = 0.75
 Jobs.spent = 0
+
+local SLICE_MIN = 0.1
+local STARVE_FRAMES = 15
 
 local COMBAT = { "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED" }
 
 local queue = {}
 local deadline
+local held = false
+local current
+local rest = false
 local timer
 local frame = CreateFrame("Frame")
 
@@ -30,14 +37,18 @@ local function Fail(where, err)
 end
 
 local function Ready(job)
+    local other = job.waitFor
+    if other and not other.done then return false end
     return job.urgent or not ns.InCombat()
 end
 
 local function Resume(job, budget)
-    local outer, before = deadline, Jobs.spent
+    local outer, before, was = deadline, Jobs.spent, current
     local start = debugprofilestop()
     deadline = budget and start + budget or nil
+    current = job
     local ok, err = resume(job.co)
+    current = was
     local spent = debugprofilestop() - start
     deadline = outer
     local inner = Jobs.spent - before
@@ -85,11 +96,24 @@ local function Schedule()
     end
 end
 
+local starved = 0
+
 local function Step()
+    local left = ns.FrameLeft(Jobs.FRAME)
+    if left < SLICE_MIN then
+        if starved < STARVE_FRAMES then
+            starved = starved + 1
+            Schedule()
+            return
+        end
+        left = SLICE_MIN
+    end
+    starved = 0
+    local budget = min(Jobs.BUDGET, left)
     local start = debugprofilestop()
     local ran = false
     while true do
-        local left = Jobs.BUDGET - (debugprofilestop() - start)
+        local left = budget - (debugprofilestop() - start)
         if ran and left <= 0 then break end
         local job
         for _, other in ipairs(queue) do
@@ -98,18 +122,22 @@ local function Step()
                 break
             end
         end
-        if not job then break end
+        if not job or (ran and job.fresh) then break end
         Resume(job, max(left, 0))
         ran = true
         if job.done then
             Drop(job)
+        end
+        if rest then
+            rest = false
+            break
         end
     end
     Schedule()
 end
 
 timer = ns.NewTimer(Step)
-frame:SetScript("OnEvent", Schedule)
+ns.OnEvent(frame, Schedule)
 
 function Jobs.Add(where, fn, urgent)
     local job = { where = where, co = create(fn), urgent = urgent and true or false }
@@ -128,9 +156,47 @@ function Jobs.Add(where, fn, urgent)
 end
 
 function Jobs.Yield()
-    if deadline and running() and debugprofilestop() >= deadline then
+    if deadline and not held and running() and debugprofilestop() >= deadline then
         yield()
     end
+end
+
+function Jobs.Sliced()
+    return deadline ~= nil and not held and running() ~= nil
+end
+
+function Jobs.Hold(on)
+    local was = held
+    held = on and true or false
+    return was
+end
+
+function Jobs.Pause()
+    if deadline and not held and running() then
+        rest = true
+        yield()
+    end
+end
+
+function Jobs.Fresh()
+    local job = current
+    if not (job and deadline and not held and running()) then return end
+    job.fresh = true
+    rest = true
+    yield()
+    job.fresh = nil
+end
+
+function Jobs.Call(fn, ...)
+    local co = create(fn)
+    local ok, err = resume(co, ...)
+    while ok and status(co) == "suspended" do
+        if running() then
+            yield()
+        end
+        ok, err = resume(co)
+    end
+    return ok, err
 end
 
 function Jobs.Finish(job)
@@ -142,6 +208,33 @@ function Jobs.Finish(job)
         Drop(job)
         Schedule()
     end
+end
+
+function Jobs.Wait(other)
+    local job = current
+    if not other or other.done then return end
+    if not (job and deadline and not held and running() and Ready(other)) then
+        Jobs.Finish(other)
+        return
+    end
+    job.waitFor = other
+    rest = true
+    yield()
+    job.waitFor = nil
+    if not other.done then
+        Jobs.Finish(other)
+    end
+end
+
+function Jobs.Cancel(job)
+    if not job or job.done then return end
+    job.done = true
+    Drop(job)
+    Schedule()
+end
+
+function Jobs.Current()
+    return current
 end
 
 function Jobs.Pending()

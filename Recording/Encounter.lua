@@ -4,7 +4,7 @@ local Target, Instance, Boss = {}, {}, {}
 ns.Target, ns.Instance, ns.Boss = Target, Instance, Boss
 
 local D = ns.Data
-local KV = ns.KV
+local Line = ns.Line
 
 local sub = string.sub
 local concat, sort = table.concat, table.sort
@@ -55,9 +55,9 @@ end
 
 function Target.Line(info, where)
     if not info then
-        return KV("TARGET", "guid", "", "where", where)
+        return Line("TARGET", "guid", "", "where", where)
     end
-    return KV("TARGET", "guid", info.guid, "entry", info.entry, "name", info.name, "level", info.level,
+    return Line("TARGET", "guid", info.guid, "entry", info.entry, "name", info.name, "level", info.level,
         "class", info.class, "type", info.kind, "hpMax", info.hpMax, "hp", info.hp, "where", where)
 end
 
@@ -88,7 +88,7 @@ function Target.DummyLine(where)
     if C_DummyControl then
         latest, latestSpec, best, bestSpec = C_DummyControl.GetRecords()
     end
-    return KV("DUMMY", "mode", mode, "health", health, "delay", delay, "bloodlust", bloodlust, "potion", potion,
+    return Line("DUMMY", "mode", mode, "health", health, "delay", delay, "bloodlust", bloodlust, "potion", potion,
         "food", food, "demon", demon, "markBuff", DummyCVar("dummyHunterMarkBuff"), "flagsRaw", GetCVar("dummyFlags"),
         "f1", DummyFlag(1), "f2", DummyFlag(2), "f3", DummyFlag(3), "f4", DummyFlag(4), "f5", DummyFlag(5),
         "f6", DummyFlag(6), "f7", DummyFlag(7),
@@ -130,7 +130,7 @@ end
 
 function Instance.Line(where)
     local info = Instance.Info()
-    return KV("INSTANCE", "name", info.name, "type", info.kind, "difficulty", info.difficulty,
+    return Line("INSTANCE", "name", info.name, "type", info.kind, "difficulty", info.difficulty,
         "difficultyName", info.difficultyName, "maxPlayers", info.maxPlayers, "dynamic", info.dynamicDifficulty,
         "isDynamic", info.isDynamic and 1 or nil, "instanceDifficulty", GetInstanceDifficulty(),
         "zone", GetRealZoneText(), "subzone", GetSubZoneText(), "raid", GetNumRaidMembers(),
@@ -147,7 +147,7 @@ function Instance.MythicLine(where)
         damage, health = mode.GetPowerLevelDamageHealthMod(map, level)
     end
     local deaths, lost = mode.GetDeathCount()
-    return KV("MPLUS", "map", map, "level", level, "affixes", affixes and concat(affixes, ","), "damagePct", damage,
+    return Line("MPLUS", "map", map, "level", level, "affixes", affixes and concat(affixes, ","), "damagePct", damage,
         "healthPct", health, "deaths", deaths, "lostS", lost, "where", where)
 end
 
@@ -172,17 +172,21 @@ function Instance.RosterLine()
     if size > 0 then
         local me = UnitName("player")
         local mine
-        for i = 1, size do
-            local name, _, subgroup = GetRaidRosterInfo(i)
-            if name == me then
-                mine = subgroup
-            end
-        end
+        local groups, tokens = {}, {}
         for i = 1, size do
             local name, _, subgroup, _, _, token = GetRaidRosterInfo(i)
+            if name == me then
+                mine = subgroup
+                groups[i] = false
+            else
+                groups[i] = subgroup
+            end
+            tokens[i] = token or false
             Count(all, token)
-            if subgroup == mine and name ~= me then
-                Count(party, token)
+        end
+        for i = 1, size do
+            if groups[i] == mine and tokens[i] then
+                Count(party, tokens[i])
             end
         end
     else
@@ -195,7 +199,7 @@ function Instance.RosterLine()
             Count(party, token)
         end
     end
-    return KV("ROSTER", "size", size, "classes", ClassList(all), "party", ClassList(party))
+    return Line("ROSTER", "size", size, "classes", ClassList(all), "party", ClassList(party))
 end
 
 Boss.UNITS = { "boss1", "boss2", "boss3", "boss4" }
@@ -239,7 +243,18 @@ function Boss.Scan()
     local found, seen = {}, {}
     for _, unit in ipairs(SCAN_UNITS) do
         if #found >= SCAN_LIMIT then break end
-        local guid, by, encounter = Boss.Check(unit)
+        local guid, by, encounter
+        if ENCOUNTER_UNIT[unit] then
+            guid, by, encounter = Boss.Check(unit)
+        else
+            local id = UnitGUID(unit)
+            if id and seen[id] == nil then
+                guid, by, encounter = Boss.Check(unit)
+                if not guid then
+                    seen[id] = false
+                end
+            end
+        end
         if guid and not seen[guid] then
             seen[guid] = true
             local info = Target.Info(unit)

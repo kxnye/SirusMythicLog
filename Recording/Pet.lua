@@ -4,11 +4,11 @@ local Pet = {}
 ns.Pet = Pet
 
 local D = ns.Data
-local Store, Recorder, ClassState, Target = ns.Store, ns.Recorder, ns.ClassState, ns.Target
-local Escape = ns.Escape
+local Stream, Recorder, ClassState, Target = ns.Stream, ns.Recorder, ns.ClassState, ns.Target
+local Esc, Hex = ns.Esc, ns.Hex
 
-local Write, Run, Now, ClientMs, SpellId = Store.Write, Recorder.Run, Recorder.Now, Recorder.ClientMs, Recorder.SpellId
-local format, match = string.format, string.match
+local Row, Timed, Run, Now = Stream.Row, Stream.Timed, Recorder.Run, Recorder.Abs
+local match, sub = string.match, string.sub
 local tonumber = tonumber
 
 local PET = ClassState.PET
@@ -70,13 +70,26 @@ Field("dmg", function()
     local _, damage = GetPetHappiness()
     return damage
 end)
+Field("dmin", function()
+    return (UnitDamage("pet"))
+end)
+Field("dmax", function()
+    local _, value = UnitDamage("pet")
+    return value
+end)
+Field("dp", function()
+    return (select(5, UnitDamage("pet")))
+end)
+Field("dn", function()
+    return (select(6, UnitDamage("pet")))
+end)
+Field("dpct", function()
+    return (select(7, UnitDamage("pet")))
+end)
 
 local stats = Recorder.Sparse("F", fields)
 
-local FIELDS = Recorder.FIELDS
-FIELDS[#FIELDS + 1] = { "J", "t,guid,entry,name,family,level" }
-FIELDS[#FIELDS + 1] = { "F", "t," .. table.concat(stats.names, ",") }
-FIELDS[#FIELDS + 1] = { "PC", "t,ev,sp,cid,csr,cer" }
+local RANK = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 local function BuildBook()
     book = {}
@@ -97,14 +110,40 @@ end
 
 local function PetSpell(name, rank)
     local ranks = name and book[name]
-    return ranks and ranks[rank or ""] or SpellId(name, rank)
+    return ranks and ranks[rank or ""]
+end
+
+local function TalentRow(t, petGuid, name, ranks)
+    return Timed(t, "PT", ";" .. Stream.Unit(petGuid, name) .. ";" .. Esc(ranks))
+end
+
+local function WriteTalents(t)
+    if not guid then return end
+    local count = GetNumTalents(1, false, true) or 0
+    if count <= 0 then return end
+    local ranks = {}
+    for index = 1, count do
+        local _, _, _, _, rank = GetTalentInfo(1, index, false, true)
+        rank = tonumber(rank) or 0
+        ranks[index] = sub(RANK, rank + 1, rank + 1)
+    end
+    Row(TalentRow, t, guid, UnitName("pet"), table.concat(ranks))
 end
 
 local function Refresh(t)
-    Recorder.PetAuras(t)
     if not guid then return end
+    ns.Units.ScanToken("pet", t)
     stats.Sample(t)
     ClassState.UnitPowers(t, PET, "pet")
+    WriteTalents(t)
+end
+
+local function PetRow(t, petGuid, name, entry, family, level)
+    if not petGuid then
+        return Timed(t, "J", "")
+    end
+    return Timed(t, "J", ";" .. Stream.Unit(petGuid, name) .. ";" .. Hex(entry or 0) .. ";" .. Esc(family) .. ";" ..
+        Hex(level or 0))
 end
 
 local function WritePet(t)
@@ -115,21 +154,16 @@ local function WritePet(t)
     stats.Reset()
     if current then
         BuildBook()
-        Write(format("J;%d;%s;%d;%s;%s;%d", t, Escape(current), Target.Entry(current), Escape(UnitName("pet")),
-            Escape(UnitCreatureFamily("pet")), UnitLevel("pet")))
+        Row(PetRow, t, current, UnitName("pet"), Target.Entry(current), UnitCreatureFamily("pet"), UnitLevel("pet"))
     else
         book = {}
-        Write(format("J;%d", t))
+        Row(PetRow, t)
     end
     Refresh(t)
 end
 
 local function OnPet()
     WritePet(Now())
-end
-
-local function OnAura()
-    Recorder.PetAuras(Now())
 end
 
 local function OnCast(event, unit, name, rank, castID)
@@ -140,13 +174,11 @@ local function OnCast(event, unit, name, rank, castID)
     if window then
         startMs, endMs = select(5, window("pet"))
     end
-    local sp = PetSpell(name, rank)
+    local rest = ";" .. Hex(tonumber(castID) or 0)
     if startMs and endMs then
-        Write(format("PC;%d;%d;%d;%d;%d;%d", t, code, sp, tonumber(castID) or 0, ClientMs(startMs) - t,
-            ClientMs(endMs) - t))
-    else
-        Write(format("PC;%d;%d;%d;%d", t, code, sp, tonumber(castID) or 0))
+        rest = rest .. ";" .. Hex(startMs - t) .. ";" .. Hex(endMs - t)
     end
+    Row(Recorder.CastLine, t, "PC", PetSpell(name, rank), name, rank, rest, ";" .. Hex(code))
 end
 
 local function OnStats()
@@ -163,7 +195,7 @@ local function OnPower(event)
     end
 end
 
-local HANDLERS = { UNIT_AURA = OnAura }
+local HANDLERS = {}
 for event in pairs(CAST_CODE) do
     HANDLERS[event] = OnCast
 end
@@ -174,7 +206,7 @@ for _, event in ipairs(STAT_EVENTS) do
     HANDLERS[event] = OnStats
 end
 
-local WHERE = { UNIT_PET = "pet.UNIT_PET" }
+local WHERE = { UNIT_PET = "pet.UNIT_PET", PET_TALENT_UPDATE = "pet.PET_TALENT_UPDATE" }
 for event in pairs(HANDLERS) do
     WHERE[event] = "pet." .. event
 end
@@ -186,22 +218,33 @@ frame:SetScript("OnEvent", function(self, event, unit, ...)
         Run(OnPet, WHERE[event])
         return
     end
+    if event == "PET_TALENT_UPDATE" then
+        events = events + 1
+        Run(WriteTalents, WHERE[event], Now())
+        return
+    end
     if unit ~= "pet" then return end
     events = events + 1
     Run(HANDLERS[event], WHERE[event], event, unit, ...)
 end)
 
+local listening = false
+
 function Pet.Begin(t)
     guid = nil
     events = 0
     WritePet(t)
+    if listening then return end
+    listening = true
     ns.RegisterUnit(frame, "UNIT_PET", "player")
+    pcall(frame.RegisterEvent, frame, "PET_TALENT_UPDATE")
     for event in pairs(HANDLERS) do
         ns.RegisterUnit(frame, event, "pet")
     end
 end
 
 function Pet.Stop()
+    listening = false
     frame:UnregisterAllEvents()
     return { events = events }
 end

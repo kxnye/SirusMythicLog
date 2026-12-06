@@ -3,7 +3,7 @@ local _, ns = ...
 local D = {}
 ns.Data = D
 
-D.AURA_SCAN = 80
+D.AURA_SCAN = 255
 
 D.SLOTS = {
     { 0,  "AMMO" },
