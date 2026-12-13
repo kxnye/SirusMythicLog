@@ -1,8 +1,8 @@
 local _, ns = ...
 
-ns.VERSION = "1.1.0"
+ns.VERSION = "1.4.2"
 ns.FORMAT = 7
-ns.SCHEMA = 11
+ns.SCHEMA = 12
 ns.loadStart = debugprofilestop()
 
 local floor, format, gsub, match = math.floor, string.format, string.gsub, string.match
@@ -406,7 +406,7 @@ function ns.ScanTooltip(method, ...)
     return count, left, right, RETRIEVING_ITEM_INFO ~= nil and left[1] == RETRIEVING_ITEM_INFO
 end
 
-local lines, texts = {}, {}
+local lines, texts, rightLines, rights = {}, {}, {}, {}
 
 function ns.ScanLines(method, ...)
     scanner:Hide()
@@ -424,6 +424,26 @@ function ns.ScanLines(method, ...)
     end
     scanner:Hide()
     return count, texts
+end
+
+function ns.ScanPair(method, ...)
+    scanner:Hide()
+    scanner:ClearLines()
+    scanner:SetOwner(UIParent, "ANCHOR_NONE")
+    scanner[method](scanner, ...)
+    local count = scanner:NumLines()
+    for i = 1, count do
+        local left, right = lines[i], rightLines[i]
+        if not left then
+            left = _G["SirusMythicLogScannerTextLeft" .. i]
+            right = _G["SirusMythicLogScannerTextRight" .. i]
+            lines[i], rightLines[i] = left, right
+        end
+        texts[i] = left:GetText()
+        rights[i] = right:GetText()
+    end
+    scanner:Hide()
+    return count, texts, rights, RETRIEVING_ITEM_INFO ~= nil and texts[1] == RETRIEVING_ITEM_INFO
 end
 
 ns.ENCHANT_TIME = ns.FormatPatterns("ITEM_ENCHANT_TIME_LEFT_SEC", "ITEM_ENCHANT_TIME_LEFT_MIN", "ITEM_ENCHANT_TIME_LEFT_HOURS",

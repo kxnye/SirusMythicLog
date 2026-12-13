@@ -2,7 +2,7 @@
 ## Title: SirusMythicLog
 ## Notes: logger sirusmythic.ru
 ## Author: sirusmythic.ru
-## Version: 1.1.0
+## Version: 1.4.2
 ## X-Sirus-Update https://github.com/kxnye/SirusMythicLog/tree/main
 ## X-Sirus-Category 7
 ## SavedVariables: SirusMythicLogDB
@@ -23,6 +23,7 @@ Recording\Cooldowns.lua
 Recording\Roster.lua
 Recording\ClassState.lua
 Recording\Pet.lua
+Recording\Watch.lua
 Recording\CombatLog.lua
 Recording\Session.lua
 Interface\SlashCommands.lua

@@ -184,6 +184,11 @@ local function WriteBoosts(w)
         w:Line("UPS", "api", 0)
         return
     end
+    if ns.Sheet.UpsState() == "wait" then
+        w:Raw("UPS", "api", 2, "state", "wait", "total", total, "max", maxPoints, "available", available, "spent", spent,
+            "count", count)
+        return
+    end
     w:Raw("UPS", "api", 1, "total", total, "max", maxPoints, "available", available, "spent", spent, "count", count)
     for i = 1, count do
         local name, points, bonus, perPoint = info.GetBonusStatInfo(i)
@@ -585,15 +590,22 @@ local function TooltipLines(slot, cache, defer)
             end
         end
     end
-    local count, left, right, pending = ns.ScanTooltip("SetInventoryItem", "player", slot)
+    local count, left, right, pending = ns.ScanPair("SetInventoryItem", "player", slot)
     local tries = 0
     while pending and tries < TIP_TRIES and ns.Jobs.Sliced() do
         tries = tries + 1
         ns.Jobs.Pause()
-        count, left, right, pending = ns.ScanTooltip("SetInventoryItem", "player", slot)
+        count, left, right, pending = ns.ScanPair("SetInventoryItem", "player", slot)
     end
     if pending then
         return {}, {}, true
+    end
+    if defer then
+        local l, r = {}, {}
+        for i = 1, count do
+            l[i], r[i] = left[i], right[i]
+        end
+        left, right = l, r
     end
     local raw = { slot = slot, count = count, left = left, right = right, keep = keep, links = tips.links, cur = cur,
         most = most, duration = duration, enabled = enabled }
@@ -688,6 +700,28 @@ local function WriteGear(w)
     end
 end
 
+local function ItemSet(link)
+    local info = GetItemInfoEx
+    if not info then return nil end
+    local setId = select(16, info(link))
+    if setId and setId ~= 0 then return setId end
+end
+
+local function ItemGuid(slot)
+    if not GetInventoryItemGUID or slot == 0 then return nil end
+    local guid = GetInventoryItemGUID("player", slot)
+    if guid and guid ~= "" then return tostring(guid) end
+end
+
+local function Transmog(slot)
+    local transmog = C_Transmog
+    if not (transmog and transmog.GetInventoryTransmogInfo) or slot == 0 then return nil end
+    local ok, look, illusion = pcall(transmog.GetInventoryTransmogInfo, "player", slot)
+    if not ok or (not look and not illusion) then return nil end
+    if (look or 0) == 0 and (illusion or 0) == 0 then return nil end
+    return tostring(look or 0) .. "," .. tostring(illusion or 0)
+end
+
 local function WriteItems(w)
     w.target = "items"
     for _, slot in ipairs(D.SLOTS) do
@@ -706,7 +740,7 @@ local function WriteItems(w)
             w:Line("ITEM", "slot", id, "key", key, "id", fields[1] or 0, "name", name, "quality", quality,
                 "ilvl", itemLevel, "type", itemType, "subType", itemSubType, "enchant", fields[2],
                 "gem1", fields[3], "gem2", fields[4], "gem3", fields[5], "gem4", fields[6], "suffix", fields[7],
-                "unique", fields[8], "linkLevel", fields[9])
+                "unique", fields[8], "linkLevel", fields[9], "set", ItemSet(link))
         end
     end
     w.target = nil
@@ -718,7 +752,7 @@ local function WriteItemLinks(w)
         local id = slot[1]
         local link = GetInventoryItemLink("player", id)
         if link then
-            w:KV("ITEMLINK", "slot", id, "link", match(link, "(item:[^|]+)") or "")
+            w:KV("ITEMLINK", "slot", id, "link", match(link, "(item:[^|]+)") or "", "ig", ItemGuid(id), "tm", Transmog(id))
             local fields
             for socket = 1, 4 do
                 local _, gemLink = GetItemGem(link, socket)
@@ -1032,7 +1066,8 @@ ns.OnEvent(sheet, function(_, event, unit)
             Cache.Changed()
         end
     elseif unit == "player" or SHEET_PLAYER[event] then
-        Cache.Changed()
+        Cache.Changed(event)
+        ns.Watch.Sheet()
     end
 end)
 sheet:RegisterEvent("PLAYER_ENTERING_WORLD")
@@ -1118,7 +1153,7 @@ end
 function Cache.Warm()
     Refresh()
     local key = SpecKey()
-    specSeen.session, specSeen.clean = key, key
+    specSeen.session, specSeen.clean, specSeen.group = key, key, key
 end
 
 function part.Schedule()
@@ -1148,6 +1183,37 @@ function Cache.MarkGear()
     part.dirty.items, part.dirty.gear = true, true
     gen, staticGen = gen + 1, staticGen + 1
     part.Schedule()
+end
+
+local lastLink, linkParts = {}, {}
+local gearGen, gearKey = 0, ""
+
+local function LinksMoved()
+    local moved = false
+    local slots = D.SLOTS
+    for i = 1, #slots do
+        local slot = slots[i][1]
+        local link = GetInventoryItemLink("player", slot) or false
+        if link ~= lastLink[slot] then
+            lastLink[slot] = link
+            moved = true
+        end
+    end
+    if not moved then return false end
+    local first = gearGen == 0
+    gearGen = gearGen + 1
+    for i = 1, #slots do
+        linkParts[i] = lastLink[slots[i][1]] or ""
+    end
+    gearKey = concat(linkParts, "\n", 1, #slots)
+    return not first
+end
+
+function Cache.GearGen()
+    if LinksMoved() then
+        Cache.MarkGear()
+    end
+    return gearGen, gearKey
 end
 
 function Cache.ItemInfo()
@@ -1661,46 +1727,44 @@ function Modifier.Snapshot(where, out)
     return key
 end
 
-local NumberText, InCombat = ns.NumberText, ns.InCombat
-local select, tostring, tonumber, max, gmatch, byte = select, tostring, tonumber, math.max, string.gmatch, string.byte
-local GetTime, UnitAura, UnitOnTaxi = GetTime, UnitAura, UnitOnTaxi
-local ENCHANT_TIME = ns.ENCHANT_TIME
+local NumberText = ns.NumberText
+local select, tostring, tonumber, gmatch = select, tostring, tonumber, string.gmatch
+local UnitStat = UnitStat
 
-local QUIET = 2
-local SETTLE = 15
-local DEAD_QUIET = 2
-local DEAD_CAP = 15
-local DEAD_RETRY = 2
-local NEXT_FRAME = 0.01
-local MAIN, OFF = D.WEAPON_SLOTS[1], D.WEAPON_SLOTS[2]
-local CLOSE = byte(")")
-local BUSY = { rec = true, armed = true }
-local TALENT_EVENT = {
-    PLAYER_TALENT_UPDATE_EX = "ex", PLAYER_TALENT_ACTIVE_GROUP_CHANGED = "group", PLAYER_TALENT_UPDATE = "talent",
-    CHARACTER_POINTS_CHANGED = "points",
-}
-local TALENT_KEYS = { "ex", "group", "talent", "points" }
+local Sheet = {}
+ns.Sheet = Sheet
 
-local frame = CreateFrame("Frame")
-local timer
-local holdUntil, dueAt, firstAt = 0, 0, 0
-local deferred = false
+local EMPTY = {}
 local bookStale = true
-local listening = false
-local lastWait, enchantHeld, enchantGone
-local talentSeen = { ex = 0, group = 0, talent = 0, points = 0 }
+local upsPoints, upsValues, upsReady = false, false, false
+local joinParts, schoolParts = {}, {}
+local mineList, noneList, otherList = {}, {}, {}
+local bodyOut, bodyN = {}, 0
+local SETTLED_DROP = { ";hpcur=", ";place=", ";dur=", ";left=", ";ev=", ";tip=", ";seen=", ";last=" }
+local SETTLED_PATTERN = {}
+for i, key in ipairs(SETTLED_DROP) do
+    SETTLED_PATTERN[i] = key .. "[^;]*"
+end
+local settledKept = {}
 
 local function Join(...)
-    local parts, last = {}, 0
+    local last = 0
     for i = 1, select("#", ...) do
         local value = select(i, ...)
-        parts[i] = value and NumberText(value) or ""
-        if parts[i] ~= "" then
+        local text = value and NumberText(value) or ""
+        joinParts[i] = text
+        if text ~= "" then
             last = i
         end
     end
     if last == 0 then return nil end
-    return concat(parts, ",", 1, last)
+    return concat(joinParts, ",", 1, last)
+end
+
+local function Clear(list)
+    for i = #list, 1, -1 do
+        list[i] = nil
+    end
 end
 
 local function List(items)
@@ -1715,99 +1779,80 @@ end
 
 local function Schools(read)
     local first = read(2)
-    local values, same = { first }, true
+    local same = true
+    schoolParts[1] = NumberText(first)
     for school = 3, 7 do
         local value = read(school)
-        values[#values + 1] = value
+        schoolParts[school - 1] = NumberText(value)
         if value ~= first then
             same = false
         end
     end
-    if same then return NumberText(first) end
-    return Join(unpack(values))
-end
-
-local function ScanAuras(filter, out)
-    for i = 1, D.AURA_SCAN do
-        local name, rank, _, count, _, duration, _, caster, _, _, spellId = UnitAura("player", i, filter)
-        if not name then return true end
-        if (caster and caster ~= "player") or (duration and duration > 0 and not D.Neutral(spellId)) then
-            return false, "aura:" .. tostring(spellId or 0) .. ":" .. (caster or "-") .. ":" .. NumberText(duration or 0)
-        end
-        out[#out + 1] = { spellId = spellId or 0, rank = rank, count = count or 0, caster = caster }
-    end
-    return true
-end
-
-local function EnchantBlocks(slot)
-    local count, texts = ns.ScanLines("SetInventoryItem", "player", slot)
-    local seen = false
-    for i = 1, count do
-        local text = texts[i]
-        if text and byte(text, -1) == CLOSE then
-            for p = 1, #ENCHANT_TIME do
-                local name = match(text, ENCHANT_TIME[p])
-                if name then
-                    if not D.NeutralEnchant(name) then return name end
-                    seen = true
-                    break
-                end
-            end
-        end
-    end
-    if not seen then return "-" end
-end
-
-local function EnchantWait()
-    local main, mainMs, _, off, offMs = GetWeaponEnchantInfo()
-    local name = main and EnchantBlocks(MAIN)
-    if name then
-        enchantHeld = MAIN
-        return "enchant:" .. MAIN .. ":" .. name, (mainMs or 0) / 1000
-    end
-    name = off and EnchantBlocks(OFF)
-    if name then
-        enchantHeld = OFF
-        return "enchant:" .. OFF .. ":" .. name, (offMs or 0) / 1000
-    end
-    if enchantHeld then
-        enchantHeld, enchantGone = false, "later"
-    end
-end
-
-local function Refusal(scan)
-    if Store.Full() then return "full" end
-    if UnitIsDeadOrGhost("player") then return "dead" end
-    if UnitOnTaxi("player") then return "flight" end
-    local clean, aura = ScanAuras("HELPFUL", scan)
-    if clean then
-        clean, aura = ScanAuras("HARMFUL", scan)
-    end
-    if aura then return aura end
-    return EnchantWait()
+    if same then return schoolParts[1] end
+    return concat(schoolParts, ",", 1, 6)
 end
 
 local function Known(scan, list)
-    for _, aura in ipairs(scan) do
+    if not list then return nil end
+    for i = 1, #scan do
+        local aura = scan[i]
         local info = list[aura.spellId]
         if info then return info, aura.spellId end
     end
 end
 
 local function AuraTokens(scan, zodiac)
-    local mine, none, other = {}, {}, {}
-    for _, aura in ipairs(scan) do
+    Clear(mineList)
+    Clear(noneList)
+    Clear(otherList)
+    for i = 1, #scan do
+        local aura = scan[i]
         local token = tostring(aura.spellId)
         if aura.count ~= 0 then
             token = token .. "x" .. aura.count
         end
         if zodiac and aura.rank == zodiac then
             token = token .. "z"
+        elseif aura.base then
+            token = token .. "b"
         end
-        local list = not aura.caster and none or aura.caster == "player" and mine or other
+        if aura.k then
+            token = token .. "@" .. aura.k
+        end
+        local caster = aura.caster
+        local list = not caster and noneList or caster == "player" and mineList or otherList
         list[#list + 1] = token
     end
-    return List(mine), List(none), List(other)
+    return List(mineList), List(noneList), List(otherList)
+end
+
+function Sheet.UpsEvent(kind)
+    if kind == "points" then
+        upsPoints = true
+    else
+        upsValues = true
+    end
+end
+
+function Sheet.UpsState()
+    if upsReady then return "ready" end
+    local info = C_PlayerInfo
+    if not info then return "none" end
+    if info.IsBonusStatsAvailable and not info.IsBonusStatsAvailable() then return "ready" end
+    local total, maxPoints, available = info.GetBonusStatPointInfo()
+    if not upsPoints and not ((maxPoints or 0) > 0) then return "wait" end
+    if upsValues or (total or 0) - (available or 0) <= 0 then
+        upsReady = true
+        return "ready"
+    end
+    for i = 1, info.GetNumBonusStats() or 0 do
+        local _, points, base = info.GetBonusStatInfo(i)
+        if (points or 0) ~= 0 or (base or 0) ~= 0 then
+            upsReady = true
+            return "ready"
+        end
+    end
+    return "wait"
 end
 
 local function Boosts()
@@ -1815,6 +1860,7 @@ local function Boosts()
     if not info then return nil end
     local count = info.GetNumBonusStats() or 0
     if count <= 0 then return nil end
+    if Sheet.UpsState() == "wait" then return "?" end
     local parts = {}
     for i = 1, count do
         local _, points = info.GetBonusStatInfo(i)
@@ -1862,82 +1908,125 @@ local function Ratings()
     return List(ratings), List(bonuses)
 end
 
-local function Put(out, key, value)
+local function Put(key, value)
     if value ~= nil then
-        out[#out + 1] = key
-        out[#out + 1] = value
+        bodyOut[bodyN + 1] = key
+        bodyOut[bodyN + 2] = value
+        bodyN = bodyN + 2
     end
 end
 
+local specRef, specGuid
+
 local function SpecRef(guid)
+    if specRef and specGuid == guid and Store.LastStatic(guid .. ":spec") == specRef then return specRef end
     local points, talents, major, minor = Spec()
-    return Store.Static(guid .. ":spec", KV("SPEC", "points", points, "talents", Text(talents), "major", Text(major),
+    specRef = Store.Static(guid .. ":spec", KV("SPEC", "points", points, "talents", Text(talents), "major", Text(major),
         "minor", Text(minor)))
+    specGuid = guid
+    return specRef
 end
 
-local function Body(scan, guid, dead)
-    local category, categorySpell = Known(scan, D.CATEGORY)
+function Sheet.MarkSpec()
+    specRef = nil
+end
+
+local function Category(scan)
+    local info, spellId = Known(scan, D.CATEGORY)
+    if info then return Join(info.rank, info.plus, spellId) end
+    local rank
+    rank, spellId = Known(scan, _G.S_CATEGORY_SPELL_ID)
+    if rank then return Join(rank, nil, spellId) end
+end
+
+local function Pet()
+    local guid = UnitGUID("pet")
+    if not guid then return end
+    Put("pet", Join(ns.Target.Entry(guid), UnitHealthMax("pet"), UnitIsDead("pet") and 1 or 0))
+    local _, str = UnitStat("pet", 1)
+    local _, agi = UnitStat("pet", 2)
+    local _, sta = UnitStat("pet", 3)
+    local _, int = UnitStat("pet", 4)
+    local _, spi = UnitStat("pet", 5)
+    Put("pst", Join(str, agi, sta, int, spi))
+    Put("parm", (select(2, UnitArmor("pet"))))
+    Put("pap", Join(UnitAttackPower("pet")))
+    if GetPetSpellBonusDamage then
+        Put("psp", GetPetSpellBonusDamage())
+    end
+end
+
+local function Stopped(extra)
+    Yield()
+    return extra ~= nil and extra.stop ~= nil and extra.stop()
+end
+
+local function Body(scan, guid, dead, extra)
+    local category = Category(scan)
     local vip, vipSpell = Known(scan, D.VIP_LEVEL)
     local zodiac, zodiacSpell = Known(scan, D.ZODIAC)
     local mine, none, other = AuraTokens(scan, zodiac)
     local ratings, bonuses = Ratings()
     local mana = UnitPowerMax("player", 0)
-    local out = {}
-    Put(out, "lv", UnitLevel("player"))
+    bodyN = 0
+    Put("lv", UnitLevel("player"))
     if not dead then
-        Put(out, "s", SpecRef(guid))
+        Put("s", SpecRef(guid))
+        if Stopped(extra) then return nil end
     end
-    Put(out, "cat", category and Join(category.rank, category.plus, categorySpell))
-    Put(out, "vip", vip and Join(vip, vipSpell))
-    Put(out, "zod", zodiac and (zodiacSpell .. "," .. zodiac))
-    Put(out, "ups", Boosts())
+    Put("cat", category)
+    Put("vip", vip and Join(vip, vipSpell))
+    Put("zod", zodiac and (zodiacSpell .. "," .. zodiac))
+    Put("ups", Boosts())
     if not dead then
-        Put(out, "mod", ModifierValues())
+        Put("mod", ModifierValues())
     end
-    Put(out, "form", Form())
-    Put(out, "pa", mine)
-    Put(out, "na", none)
-    Put(out, "oa", other)
+    Put("form", Form())
+    Put("pa", mine)
+    Put("na", none)
+    Put("oa", other)
     if not dead then
-        Put(out, "ammo", Ammo())
+        Put("ammo", Ammo())
     end
+    if Stopped(extra) then return nil end
     for stat, key in ipairs(D.STAT_KEY) do
-        Put(out, key, Join(UnitStat("player", stat)))
+        Put(key, Join(UnitStat("player", stat)))
     end
-    Put(out, "hp", UnitHealthMax("player"))
+    Put("hp", UnitHealthMax("player"))
     if not dead then
-        Put(out, "hpcur", UnitHealth("player"))
+        Put("hpcur", UnitHealth("player"))
     end
-    Put(out, "mp", mana > 0 and mana or nil)
-    Put(out, "arm", Join(UnitArmor("player")))
-    Put(out, "def", Join(UnitDefense("player")))
-    Put(out, "dodge", GetDodgeChance())
-    Put(out, "parry", GetParryChance())
-    Put(out, "block", GetBlockChance())
-    Put(out, "bv", GetShieldBlock())
-    Put(out, "ap", Join(UnitAttackPower("player")))
-    Put(out, "rap", Join(UnitRangedAttackPower("player")))
-    Put(out, "mcr", GetCritChance())
-    Put(out, "rcr", GetRangedCritChance())
-    Put(out, "ex", Join(GetExpertise()))
-    Put(out, "ms", Join(UnitAttackSpeed("player")))
-    Put(out, "md", Join(UnitDamage("player")))
-    Put(out, "rd", Join(UnitRangedDamage("player")))
-    Put(out, "sp", Schools(GetSpellBonusDamage))
-    Put(out, "cr", Schools(GetSpellCritChance))
-    Put(out, "heal", GetSpellBonusHealing())
-    Put(out, "pen", GetSpellPenetration())
-    Put(out, "arp", GetArmorPenetration())
-    Put(out, "mreg", Join(GetManaRegen()))
-    Put(out, "r", ratings)
-    Put(out, "rb", bonuses)
+    Put("mp", mana > 0 and mana or nil)
+    Put("arm", Join(UnitArmor("player")))
+    Put("def", Join(UnitDefense("player")))
+    Put("dodge", GetDodgeChance())
+    Put("parry", GetParryChance())
+    Put("block", GetBlockChance())
+    Put("bv", GetShieldBlock())
+    Put("ap", Join(UnitAttackPower("player")))
+    Put("rap", Join(UnitRangedAttackPower("player")))
+    Put("mcr", GetCritChance())
+    Put("rcr", GetRangedCritChance())
+    Put("ex", Join(GetExpertise()))
+    Put("ms", Join(UnitAttackSpeed("player")))
+    Put("md", Join(UnitDamage("player")))
+    Put("rd", Join(UnitRangedDamage("player")))
+    if Stopped(extra) then return nil end
+    Put("sp", Schools(GetSpellBonusDamage))
+    Put("cr", Schools(GetSpellCritChance))
+    Put("heal", GetSpellBonusHealing())
+    Put("pen", GetSpellPenetration())
+    Put("arp", GetArmorPenetration())
+    Put("mreg", Join(GetManaRegen()))
+    Put("r", ratings)
+    Put("rb", bonuses)
     for school = 1, 6 do
         local base, total, pos, neg = UnitResistance("player", school)
         if base ~= 0 or total ~= 0 or pos ~= 0 or neg ~= 0 then
-            Put(out, "res" .. school, Join(base, total, pos, neg))
+            Put("res" .. school, Join(base, total, pos, neg))
         end
     end
-    Put(out, "place", (select(2, GetInstanceInfo())))
+    Put("place", (select(2, GetInstanceInfo())))
     local durability = {}
     for slot = 1, 19 do
         local cur, most = GetInventoryItemDurability(slot)
@@ -1945,25 +2034,52 @@ local function Body(scan, guid, dead)
             durability[#durability + 1] = slot .. ":" .. cur .. ":" .. most
         end
     end
-    Put(out, "dur", List(durability))
-    return KV("", unpack(out))
+    Put("dur", List(durability))
+    if extra then
+        local _, prem = Known(scan, _G.S_PREMIUM_SPELL_ID)
+        local _, fac = Known(scan, _G.FACTION_OVERRIDE_BY_DEBUFFS)
+        Put("prem", prem)
+        Put("fac", fac)
+        Put("we", extra.we)
+        Pet()
+    end
+    local text = KV("", unpack(bodyOut, 1, bodyN))
+    for i = bodyN, 1, -1 do
+        bodyOut[i] = nil
+    end
+    return text
+end
+
+local function SettledWe(value)
+    return ";we=" .. gsub(value, "(%d+:[^:,]*):[^,]*", "%1")
+end
+
+local function SettledAuras(field, list)
+    local kept, n = settledKept, 0
+    for token in gmatch(list, "[^,]+") do
+        if not D.Neutral(tonumber(match(token, "^%d+"))) then
+            n = n + 1
+            kept[n] = token
+        end
+    end
+    if n == 0 then return "" end
+    local text = concat(kept, ",", 1, n)
+    for i = n, 1, -1 do
+        kept[i] = nil
+    end
+    return ";" .. field .. text
 end
 
 local function Settled(text)
-    text = gsub(text, ";hpcur=[^;]*", "")
-    text = gsub(text, ";place=[^;]*", "")
-    text = gsub(text, ";dur=[^;]*", "")
-
-    return (gsub(text, ";([pn]a=)([^;]*)", function(field, list)
-        local kept = {}
-        for token in gmatch(list, "[^,]+") do
-            if not D.Neutral(tonumber(match(token, "^%d+"))) then
-                kept[#kept + 1] = token
-            end
+    for i = 1, #SETTLED_DROP do
+        if find(text, SETTLED_DROP[i], 1, true) then
+            text = gsub(text, SETTLED_PATTERN[i], "")
         end
-        if #kept == 0 then return "" end
-        return ";" .. field .. concat(kept, ",")
-    end))
+    end
+    if find(text, ";we=", 1, true) then
+        text = gsub(text, ";we=([^;]*)", SettledWe)
+    end
+    return (gsub(text, ";([pn]a=)([^;]*)", SettledAuras))
 end
 
 local function Ends(text, tail)
@@ -1996,312 +2112,17 @@ local function Player()
     return { name = UnitName("player"), class = classId, race = raceToken, raceId = raceId }
 end
 
-local function Busy()
-    return ns.Recorder.Active() or BUSY[ns.Session.State()] or ns.Session.Pending()
-end
-
-local function Take()
-    if InCombat() then return end
-    firstAt = 0
-    if Busy() then
-        deferred = true
-        return
-    end
-    local g0 = gen
-    local scan = {}
-    local wait, left = Refusal(scan)
-    if wait then
-        lastWait = wait
-        if left and left > 0 then
-            timer.Start(left + QUIET)
-        end
-        return
-    end
-    ns.Jobs.Fresh()
-    if gen ~= g0 or InCombat() then return end
-    if Busy() then
-        deferred = true
-        return
-    end
-    local guid = UnitGUID("player")
-    local body = Body(scan, guid)
-    local last = Store.LastClean()
-    local at = last and find(last, ";lv=", 1, true)
-    if at and Settled(last:sub(at)) == Settled(body) then return end
-    local gear = GearRef(guid)
-    local book = BookRef(guid)
-    if gen ~= g0 then return end
-    local head = KV("CLEAN", "at", time(), "g", gear, "b", book)
-    Store.AddClean(head .. body, Player())
-    ns.Button.Refresh()
-    ns.Panel.Refresh()
-end
-
-local function Run(where, fn, ...)
-    local ok, err = pcall(fn, ...)
-    if ok then return end
-    Store.AddError(KV("ERROR", "time", ns.Stamp(), "where", where, "text", tostring(err)))
-    ns.SayError()
-end
-
-local cleaning
-
-local function CleanJob()
-    if cleaning then return end
-    cleaning = ns.Jobs.Add("clean", function()
-        cleaning = nil
-        local ok, err = ns.Jobs.Call(Take)
-        if not ok then
-            Store.AddError(KV("ERROR", "time", ns.Stamp(), "where", "clean", "text", tostring(err)))
-            ns.SayError()
-        end
-    end)
-end
-
-timer = ns.NewTimer(CleanJob)
-
-local Jobs = ns.Jobs
-local deadAt, deadTaken, deadTries, deadGen = nil, false, 0, 0
-local deadTimer
-
-local function ScanFilter(scan, filter)
-    for i = 1, D.AURA_SCAN do
-        local name, rank, _, count, _, _, _, caster, _, _, spellId = UnitAura("player", i, filter)
-        if not name then return end
-        scan[#scan + 1] = { spellId = spellId or 0, rank = rank, count = count or 0, caster = caster }
-    end
-end
-
-local function DeadGone(gen)
-    return gen ~= deadGen or not ns.Recorder.Active() or not UnitIsDeadOrGhost("player")
-end
-
-local DeadWait
-
-local function DeadTake(gen, from)
-    local t = ns.Recorder.Now()
-    local calm = changedAt > 0 and ns.MsSince(changedAt) or nil
-    local scan = {}
-    ScanFilter(scan, "HELPFUL")
-    for step = 1, 2 do
-        Jobs.Yield()
-        if DeadGone(gen) then return end
-        if changedAt ~= from and deadTries < DEAD_RETRY then
-            deadTries = deadTries + 1
-            return DeadWait(gen)
-        end
-        if step == 1 then
-            ScanFilter(scan, "HARMFUL")
-        end
-    end
-    local body = Body(scan, UnitGUID("player"), true)
-    ns.Stream.RawLine(KV("DEAD", "t", t, "calm", calm, "ghost", UnitIsGhost("player") and 1 or nil) .. body)
-    deadAt = nil
-end
-
-DeadWait = function(gen)
-    if DeadGone(gen) then
-        if gen == deadGen then
-            deadAt = nil
-        end
-        return
-    end
-    local now = GetTime()
-    local wait = min(DEAD_QUIET - (now - changedAt), deadAt + DEAD_CAP - now)
-    if wait > NEXT_FRAME then
-        deadTimer.Start(wait)
-        return
-    end
-    local from = changedAt
-    Jobs.Add("dead", function()
-        DeadTake(gen, from)
-    end, true)
-end
-
-deadTimer = ns.NewTimer(function()
-    Run("dead", DeadWait, deadGen)
-end)
-
-local function Touch(wait)
-    if InCombat() then return end
-    local now = GetTime()
-    if wait > QUIET then
-        holdUntil = max(holdUntil, now + wait)
-    end
-    if firstAt == 0 or firstAt + SETTLE < now then
-        firstAt = now
-    end
-    dueAt = max(min(now + QUIET, firstAt + SETTLE), holdUntil)
-    if Busy() then
-        deferred = true
-        return
-    end
-    deferred = false
-    timer.Start(dueAt - now)
-end
-
-local UNIT_TRIGGERS = { "UNIT_AURA", "UNIT_STATS", "UNIT_INVENTORY_CHANGED" }
-local TRIGGERS = {
-    "PLAYER_EQUIPMENT_CHANGED", "CHARACTER_POINTS_CHANGED", "PLAYER_TALENT_UPDATE", "GLYPH_ADDED", "GLYPH_REMOVED",
-    "GLYPH_UPDATED", "PLAYER_LEVEL_UP", "UPDATE_SHAPESHIFT_FORM", "SPELLS_CHANGED", "SKILL_LINES_CHANGED",
-    "PLAYER_CONTROL_GAINED",
-}
-
-local function Listen(on)
-    if on == listening then return end
-    listening = on
-    for _, event in ipairs(UNIT_TRIGGERS) do
-        if on then
-            ns.RegisterUnit(frame, event, "player")
-        else
-            frame:UnregisterEvent(event)
-        end
-    end
-    for _, event in ipairs(TRIGGERS) do
-        if on then
-            frame:RegisterEvent(event)
-        else
-            frame:UnregisterEvent(event)
-        end
-    end
-end
-
-function frame:PLAYER_ENTERING_WORLD()
-    Listen(not InCombat())
-    Touch(SETTLE)
-end
-
-function frame:PLAYER_REGEN_DISABLED()
-    timer.Stop()
-    firstAt = 0
-    Listen(false)
-end
-
-function frame:PLAYER_REGEN_ENABLED()
-    Listen(true)
-    Touch(QUIET)
-end
-
-function frame:PLAYER_EQUIPMENT_CHANGED()
-    Touch(SETTLE)
-end
-
-frame.CHARACTER_POINTS_CHANGED = frame.PLAYER_EQUIPMENT_CHANGED
-frame.PLAYER_TALENT_UPDATE = frame.PLAYER_EQUIPMENT_CHANGED
-function frame:PLAYER_TALENT_UPDATE_EX()
-    if Snapshot.SpecMoved("clean") then
-        Touch(SETTLE)
-    end
-end
-frame.PLAYER_TALENT_ACTIVE_GROUP_CHANGED = frame.PLAYER_EQUIPMENT_CHANGED
-frame.GLYPH_ADDED = frame.PLAYER_EQUIPMENT_CHANGED
-frame.GLYPH_REMOVED = frame.PLAYER_EQUIPMENT_CHANGED
-frame.GLYPH_UPDATED = frame.PLAYER_EQUIPMENT_CHANGED
-frame.PLAYER_LEVEL_UP = frame.PLAYER_EQUIPMENT_CHANGED
-
-function frame:UNIT_AURA(unit)
-    if unit == "player" then
-        Touch(QUIET)
-    end
-end
-
-frame.UNIT_STATS = frame.UNIT_AURA
-
-function frame:UNIT_INVENTORY_CHANGED(unit)
-    if unit ~= "player" then return end
-    if enchantHeld then
-        local main, _, _, off = GetWeaponEnchantInfo()
-        if not (enchantHeld == MAIN and main or enchantHeld == OFF and off) then
-            enchantHeld, enchantGone = false, "inv"
-        end
-    end
-    Touch(QUIET)
-end
-
-function frame:UPDATE_SHAPESHIFT_FORM()
-    Touch(QUIET)
-end
-
-frame.PLAYER_CONTROL_GAINED = frame.UPDATE_SHAPESHIFT_FORM
-
-function frame:SPELLS_CHANGED()
+function Sheet.MarkBook()
     bookStale = true
 end
 
-function frame:PLAYER_DEAD()
-    if deadTaken or not ns.Recorder.Active() then return end
-    deadTaken = true
-    deadGen = deadGen + 1
-    deadAt, deadTries = GetTime(), 0
-    deadTimer.Start(DEAD_QUIET)
+function Sheet.ChangedAt()
+    return changedAt
 end
 
-function frame:PLAYER_ALIVE()
-    if UnitIsDeadOrGhost("player") then return end
-    deadTaken, deadAt = false, nil
-    deadGen = deadGen + 1
-    deadTimer.Stop()
+function Sheet.Gen()
+    return gen
 end
 
-frame.PLAYER_UNGHOST = frame.PLAYER_ALIVE
-
-frame.SKILL_LINES_CHANGED = frame.SPELLS_CHANGED
-
-ns.OnEvent(frame, function(self, event, ...)
-    local talent = TALENT_EVENT[event]
-    if talent then
-        talentSeen[talent] = talentSeen[talent] + 1
-    end
-    Run(event, self[event], self, ...)
-end)
-
-frame:RegisterEvent("PLAYER_ENTERING_WORLD")
-frame:RegisterEvent("PLAYER_REGEN_DISABLED")
-frame:RegisterEvent("PLAYER_REGEN_ENABLED")
-frame:RegisterEvent("PLAYER_DEAD")
-frame:RegisterEvent("PLAYER_ALIVE")
-frame:RegisterEvent("PLAYER_UNGHOST")
-if frame.RegisterCustomEvent then
-    pcall(frame.RegisterCustomEvent, frame, "PLAYER_TALENT_UPDATE_EX")
-    pcall(frame.RegisterCustomEvent, frame, "PLAYER_TALENT_ACTIVE_GROUP_CHANGED")
-end
-
-function CleanStats.StateChanged()
-    if not Busy() then
-        if deferred then
-            Touch(QUIET)
-        end
-    elseif deferred or timer.running then
-        timer.Stop()
-        deferred = true
-        dueAt = max(GetTime() + QUIET, holdUntil)
-    end
-end
-
-function CleanStats.Resume()
-    if not deferred or InCombat() or Busy() then return end
-    deferred = false
-    local left = dueAt - GetTime()
-    if left > 0 then
-        timer.Start(left)
-    else
-        CleanJob()
-    end
-end
-
-function CleanStats.Probes(out)
-    if lastWait then
-        out[#out + 1] = ns.ProbeLine("clean.wait", lastWait)
-    end
-    if enchantGone then
-        out[#out + 1] = ns.ProbeLine("clean.enchant", enchantGone)
-    end
-    local seen, any = {}, false
-    for i, key in ipairs(TALENT_KEYS) do
-        seen[i] = key .. ":" .. talentSeen[key]
-        any = any or talentSeen[key] > 0
-    end
-    if any then
-        out[#out + 1] = ns.ProbeLine("talent.events", concat(seen, ","))
-    end
-end
+Sheet.Body, Sheet.Settled, Sheet.SpecRef, Sheet.GearRef, Sheet.BookRef, Sheet.Player = Body, Settled, SpecRef, GearRef, BookRef, Player
+Sheet.Join, Sheet.List = Join, List

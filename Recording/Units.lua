@@ -10,7 +10,7 @@ local Hex, Esc, NumberText = ns.Hex, ns.Esc, ns.NumberText
 local Row, Timed, Now = Stream.Row, Stream.Timed, Stream.Now
 local floor, sub, concat, match = math.floor, string.sub, table.concat, string.match
 local next, pairs, ipairs, type = next, pairs, ipairs, type
-local UnitGUID, UnitAura, UnitHealth, UnitHealthMax = UnitGUID, UnitAura, UnitHealth, UnitHealthMax
+local UnitGUID, UnitAura, UnitHealth, UnitHealthMax, GetTime = UnitGUID, UnitAura, UnitHealth, UnitHealthMax, GetTime
 
 local AURA_WARN_AT = 41
 local AURA_CAP = 160
@@ -82,6 +82,11 @@ local probes = {}
 local counters = {}
 local lastProc = {}
 local auraCapWarned, aura41Warned = false, false
+local onPlayer
+local quiet = true
+local late = false
+local owlName = GetSpellInfo(24858)
+local owlTok, owlBits, owlSeen = {}, {}, {}
 
 local function ResetCounters()
     counters.allyHealth, counters.enemyPolls, counters.enemyChanges, counters.visDeath, counters.visHealth = 0, 0, 0, 0, 0
@@ -312,10 +317,9 @@ local function TipValue(t, token, index, filter, sp)
     end
 end
 
-local function ScanFilter(rec, token, filter, f, t, fresh, silent)
+local function ScanOther(rec, token, filter, f, t, fresh, silent)
     local au = rec.au
-    local mine = rec.player
-    local ug, un = mine and false or rec.guid, rec.name
+    local ug, un = rec.guid, rec.name
     local base = scanGen * OCC_STEP
     local fKey = f * SP_STEP
     for i = 1, AURA_SCAN do
@@ -332,16 +336,13 @@ local function ScanFilter(rec, token, filter, f, t, fresh, silent)
         elseif caster then
             sg, sn = Caster(caster)
         end
-        local key0 = sp + fKey
-        if not mine then
-            local index = rec.srcIdx[sg or ""]
-            if not index then
-                rec.srcN = rec.srcN + 1
-                index = rec.srcN
-                rec.srcIdx[sg or ""] = index
-            end
-            key0 = key0 + index * SRC_STEP
+        local index = rec.srcIdx[sg or ""]
+        if not index then
+            rec.srcN = rec.srcN + 1
+            index = rec.srcN
+            rec.srcIdx[sg or ""] = index
         end
+        local key0 = sp + fKey + index * SRC_STEP
         local k = 0
         local o = occ[key0]
         if o and o >= base then
@@ -356,7 +357,7 @@ local function ScanFilter(rec, token, filter, f, t, fresh, silent)
         d = d - d % 1
         local a = au[key]
         if not a then
-            if rec.auN >= AURA_CAP and not rec.player then
+            if rec.auN >= AURA_CAP then
                 if not auraCapWarned and not silent then
                     auraCapWarned = true
                     Warn(t, "auracap", token)
@@ -368,12 +369,6 @@ local function ScanFilter(rec, token, filter, f, t, fresh, silent)
                 if not silent then
                     Row(AuraRow, t, ug, un, fresh and "=" or "+", sp, count, d, e, sg, sn, k, f, name)
                     Probe(rec, token, t, sp, i, filter, caster, sg)
-                    if rec.player and TIP_SPELLS[sp] then
-                        TipValue(t, token, i, filter, sp)
-                    end
-                end
-                if rec.player and sg == "p" and d > 0 and not fresh then
-                    Proc(sp, t, 1)
                 end
             end
         else
@@ -383,24 +378,100 @@ local function ScanFilter(rec, token, filter, f, t, fresh, silent)
                 a.n, a.d, a.e, a.sg, a.sn = count, d, e, sg, sn
                 if not silent then
                     Row(AuraRow, t, ug, un, "~", sp, count, dd, e, sg, sn, k, f)
-                    if rec.player and TIP_SPELLS[sp] then
-                        TipValue(t, token, i, filter, sp)
-                    end
-                end
-                if rec.player and sg == "p" and d > 0 then
-                    Proc(sp, t, 2)
                 end
             elseif count ~= a.n then
                 local dd = d ~= a.d and d or nil
                 a.n, a.d = count, d
                 if not silent then
                     Row(AuraRow, t, ug, un, "#", sp, count, dd, e, sg, sn, k, f)
-                    if rec.player and TIP_SPELLS[sp] then
+                end
+            end
+        end
+    end
+end
+
+local function ScanPlayer(rec, token, filter, f, t, fresh, silent)
+    local au = rec.au
+    local un = rec.name
+    local base = scanGen * OCC_STEP
+    local fKey = f * SP_STEP
+    local hook = onPlayer
+    for i = 1, AURA_SCAN do
+        local name, rank, _, count, _, duration, expiration, caster, _, _, sp = UnitAura(token, i, filter)
+        if not name then break end
+        if i == AURA_WARN_AT and not aura41Warned and not silent then
+            aura41Warned = true
+            Warn(t, "aura41", token)
+        end
+        sp = sp or 0
+        local sg, sn
+        if caster == "player" then
+            sg = "p"
+        elseif caster then
+            sg, sn = Caster(caster)
+        end
+        local key0 = sp + fKey
+        local k = 0
+        local o = occ[key0]
+        if o and o >= base then
+            k = o - base + 1
+        end
+        occ[key0] = base + k
+        local key = key0 + k * K_STEP
+        count = count or 0
+        local e = (expiration or 0) * 1000 + 0.5
+        e = e - e % 1
+        local d = (duration or 0) * 1000 + 0.5
+        d = d - d % 1
+        local a = au[key]
+        if not a then
+            rec.auN = rec.auN + 1
+            a = { sp = sp, f = f, k = k, n = count, d = d, e = e, sg = sg, sn = sn, gen = scanGen, i = i, rk = rank }
+            au[key] = a
+            if hook and not fresh then
+                hook("+", sp, count, d, e, sg, f)
+            end
+            if not silent then
+                Row(AuraRow, t, false, un, fresh and "=" or "+", sp, count, d, e, sg, sn, k, f, name)
+                Probe(rec, token, t, sp, i, filter, caster, sg)
+                if TIP_SPELLS[sp] then
+                    TipValue(t, token, i, filter, sp)
+                end
+            end
+            if sg == "p" and d > 0 and not fresh then
+                Proc(sp, late and e - d or t, 1)
+            end
+        else
+            a.gen, a.i, a.rk = scanGen, i, rank
+            if e ~= a.e or sg ~= a.sg then
+                local dd = d ~= a.d and d or nil
+                a.n, a.d, a.e, a.sg, a.sn = count, d, e, sg, sn
+                if hook then
+                    hook("~", sp, count, d, e, sg, f)
+                end
+                if not silent then
+                    Row(AuraRow, t, false, un, "~", sp, count, dd, e, sg, sn, k, f)
+                    if TIP_SPELLS[sp] then
                         TipValue(t, token, i, filter, sp)
                     end
                 end
-                if rec.player and sg == "p" and d > 0 then
-                    Proc(sp, t, 3)
+                if sg == "p" and d > 0 then
+                    Proc(sp, late and e - d or t, 2)
+                end
+            elseif count ~= a.n then
+                local dd = d ~= a.d and d or nil
+                a.n, a.d = count, d
+                if hook then
+                    hook("#", sp, count, d, e, sg, f)
+                end
+                if not silent then
+                    Row(AuraRow, t, false, un, "#", sp, count, dd, e, sg, sn, k, f)
+                    if TIP_SPELLS[sp] then
+                        TipValue(t, token, i, filter, sp)
+                    end
+                end
+                if sg == "p" and d > 0 then
+                    Proc(sp, late and e - d or t, 3)
                 end
             end
         end
@@ -414,13 +485,17 @@ local function Scan(rec, token, t, silent)
         rec.au, rec.auN, rec.srcIdx, rec.srcN = {}, 0, {}, 0
     end
     rec.auraAt, rec.auraTok = t, token
-    ScanFilter(rec, token, "HELPFUL", 0, t, fresh, silent)
-    ScanFilter(rec, token, "HARMFUL", 1, t, fresh, silent)
+    local scan = rec.player and ScanPlayer or ScanOther
+    scan(rec, token, "HELPFUL", 0, t, fresh, silent)
+    scan(rec, token, "HARMFUL", 1, t, fresh, silent)
     local ug, un = rec.player and false or rec.guid, rec.name
     for key, a in next, rec.au do
         if a.gen ~= scanGen then
             rec.au[key] = nil
             rec.auN = rec.auN - 1
+            if rec.player and onPlayer then
+                onPlayer("-", a.sp, a.n, a.d, a.e, a.sg, a.f)
+            end
             if not silent then
                 Row(AuraRow, t, ug, un, "-", a.sp, nil, nil, nil, a.sg, a.sn, a.k, a.f)
             end
@@ -477,6 +552,41 @@ end
 local function Group(t)
     groupAt = t
     raidN, partyN = GetNumRaidMembers(), GetNumPartyMembers()
+end
+
+local RAID_UNIT = {}
+for i = 1, 40 do
+    RAID_UNIT["raid" .. i] = true
+end
+
+local function OwlOf(token)
+    local guid = false
+    if RAID_UNIT[token] and owlName then
+        local _, class = UnitClass(token)
+        if class == "DRUID" then
+            guid = UnitGUID(token) or false
+            if guid == playerGuid then
+                guid = false
+            end
+        end
+    end
+    owlTok[token] = guid
+    return guid
+end
+
+local function Owl(token, t, guid)
+    local bits = UnitAura(token, owlName) and 1 or 0
+    if bits == 1 then
+        owlSeen[guid] = true
+    elseif not owlSeen[guid] then
+        return
+    end
+    if UnitIsDeadOrGhost(token) then bits = bits + 2 end
+    if UnitInRange(token) then bits = bits + 4 end
+    if UnitIsConnected(token) then bits = bits + 8 end
+    if owlBits[guid] == bits then return end
+    owlBits[guid] = bits
+    Row(BitsRow, t, guid, UnitName(token), "OW", bits)
 end
 
 local sweepDirty = true
@@ -684,18 +794,25 @@ end)
 
 local Listen
 
+local AuraMode
+
 function Units.Begin(t)
     local ring = live
     part = true
     live = true
+    AuraMode()
     Listen(true)
     probes = {}
     ResetCounters()
+    for guid in next, owlBits do
+        owlBits[guid] = nil
+    end
     Rescan(t, ring)
 end
 
 function Units.Live(on)
     live = on and true or false
+    AuraMode()
     if on then
         Listen(true)
         Rescan(Now(), false)
@@ -706,6 +823,11 @@ function Units.End()
     part = false
     return counters
 end
+
+function Units.OnPlayerAura(fn)
+    onPlayer = fn
+end
+
 
 function Units.Want(guid, flags)
     if guid and flags and floor(flags / 2048) % 2 == 1 and floor(flags / 256) % 2 == 0 then
@@ -787,6 +909,13 @@ local function OnAura(token)
         return
     end
     if not live then return end
+    local owl = owlTok[token]
+    if owl == nil then
+        owl = OwlOf(token)
+    end
+    if owl and part then
+        Owl(token, t, owl)
+    end
     if buffers[token] then
         if not CheckInteractDistance(token, 1) then
             counters.far = counters.far + 1
@@ -880,6 +1009,9 @@ frame:SetScript("OnEvent", function(_, event, token)
         bossLive = UnitExists("boss1") or UnitExists("boss2") or UnitExists("boss3") or UnitExists("boss4") or false
     else
         groupAt = nil
+        for token in next, owlTok do
+            owlTok[token] = nil
+        end
     end
 end)
 frame:RegisterEvent("PLAYER_TARGET_CHANGED")
@@ -898,7 +1030,52 @@ ns.RegisterUnit(petFrame, "UNIT_PET", "player")
 frame:RegisterEvent("INSTANCE_ENCOUNTER_ENGAGE_UNIT")
 frame:RegisterEvent("RAID_ROSTER_UPDATE")
 frame:RegisterEvent("PARTY_MEMBERS_CHANGED")
-frame:RegisterEvent("UNIT_AURA")
+
+local selfFrame = CreateFrame("Frame")
+local selfAt, selfAgain = -1, false
+
+local function SelfAgain()
+    selfFrame:SetScript("OnUpdate", nil)
+    selfAgain = false
+    if live or not quiet then return end
+    selfAt = GetTime()
+    ns.Recorder.Run(OnAura, "aura", "player")
+end
+
+selfFrame:SetScript("OnEvent", function(_, _, token)
+    if token ~= "player" then return end
+    local now = GetTime()
+    if now == selfAt then
+        if not selfAgain then
+            selfAgain = true
+            selfFrame:SetScript("OnUpdate", SelfAgain)
+        end
+        return
+    end
+    selfAt = now
+    ns.Recorder.Run(OnAura, "aura", token)
+end)
+
+local auraAll, auraSelf = false, false
+
+AuraMode = function()
+    local all, own = live, not live and quiet
+    if own ~= auraSelf and not own then
+        selfFrame:UnregisterEvent("UNIT_AURA")
+    end
+    if all ~= auraAll then
+        if all then
+            frame:RegisterEvent("UNIT_AURA")
+        else
+            frame:UnregisterEvent("UNIT_AURA")
+        end
+    end
+    if own ~= auraSelf and own then
+        ns.RegisterUnit(selfFrame, "UNIT_AURA", "player")
+    end
+    auraAll, auraSelf = all, own
+end
+AuraMode()
 
 local listening = false
 
@@ -909,4 +1086,25 @@ Listen = function(on)
     for _, event in ipairs(LIVE_EVENTS) do
         pcall(method, frame, event)
     end
+end
+
+function Units.Quiet(on)
+    if quiet == on then return end
+    quiet = on
+    AuraMode()
+    if on and not live then
+        late = true
+        ns.Recorder.Run(OnAura, "aura", "player")
+        late = false
+    end
+end
+
+function Units.PlayerAuras(fresh)
+    playerGuid = playerGuid or UnitGUID("player")
+    local me = playerGuid and recs[playerGuid]
+    if (fresh or not (me and me.au)) and not live then
+        OnAura("player")
+        me = recs[playerGuid]
+    end
+    return me and me.au
 end

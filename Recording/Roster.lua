@@ -71,6 +71,7 @@ local function Refresh()
                 tokenOf[guid] = member.tok
             end
             local _, class = UnitClass(member.tok)
+            member.class = class
             if not member.owner and BUFFER_CLASS[class] and member.tok ~= "player" then
                 buffers[member.tok] = true
             end
@@ -217,7 +218,8 @@ local function Gear(token)
             local id = GetInventoryItemID and GetInventoryItemID(token, slot)
             if id then
                 slots[slot] = "?" .. id
-                missing = true
+                missing = missing or {}
+                missing[id] = true
             else
                 slots[slot] = ""
             end
@@ -258,12 +260,17 @@ local function Read(guid, token)
     local groups = GetNumTalentGroups(true) or 1
     local active = GetActiveTalentGroup(true) or 1
     local points, talents = Talents(active)
+    local other, points2, talents2
+    if groups > 1 then
+        other = active == 1 and 2 or 1
+        points2, talents2 = Talents(other)
+    end
     local gear, missing = Gear(token)
     local _, class = UnitClass(token)
     local _, race = UnitRace(token)
     local text = KV("IN", "g", guid, "at", time(), "gt", format("%.3f", GetTime()), "name", UnitName(token),
         "class", class, "race", race, "lvl", UnitLevel(token), "how", how, "groups", groups, "active", active,
-        "pts", points, "tal", talents, "gear", gear, "gly", Glyphs(guid))
+        "pts", points, "tal", talents, "gear", gear, "gly", Glyphs(guid), "g2", other, "pts2", points2, "tal2", talents2)
     Store.Inspected(guid, text)
     tries[guid] = nil
     if how == "self" then
@@ -315,16 +322,27 @@ local function OnGlyphs(guid)
     end
 end
 
+local AUTHORS_FRESH = 5
+local authors, authorsAt = nil, -AUTHORS_FRESH
+
 local function Next()
     local me = UnitGUID("player")
+    local later
     for _, member in ipairs(members) do
         local guid = member.guid
         if not member.owner and guid ~= me and UnitIsPlayer(member.tok)
             and (not done[guid] or due[guid] or waitItem[guid] == "retry")
             and (tries[guid] or 0) < TRIES then
-            return member
+            if member.class == "DRUID" then return member end
+            local now = GetTime()
+            if now - authorsAt >= AUTHORS_FRESH then
+                authors, authorsAt = ns.Units.AuraCasters(), now
+            end
+            if authors[guid] then return member end
+            later = later or member
         end
     end
+    return later
 end
 
 local function Allowed()
@@ -359,6 +377,11 @@ local function Tick()
         return
     end
     if not UnitIsConnected(token) or not CheckInteractDistance(token, 1) then
+        counters.far = counters.far + 1
+        tries[member.guid] = (tries[member.guid] or 0) + 1
+        return
+    end
+    if CanInspect and not CanInspect(token) then
         counters.far = counters.far + 1
         tries[member.guid] = (tries[member.guid] or 0) + 1
         return
@@ -441,13 +464,17 @@ ns.OnEvent(frame, function(_, event, arg)
             end
         end
     elseif event == "GET_ITEM_INFO_RECEIVED" then
+        local any = false
         for guid, wait in pairs(waitItem) do
-            if wait == true then
+            if type(wait) == "table" and (arg == nil or wait[arg]) then
                 waitItem[guid] = "retry"
                 tries[guid] = nil
+                any = true
             end
         end
-        Kick()
+        if any then
+            Kick()
+        end
     elseif event == "PLAYER_REGEN_ENABLED" then
         for guid in pairs(tries) do
             if not done[guid] or due[guid] then

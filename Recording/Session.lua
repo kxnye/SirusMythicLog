@@ -64,10 +64,38 @@ local final
 
 local frame = CreateFrame("Frame")
 
+local addonListen = false
+local drTimer, drFor, recMode
+
+local function DrOpen()
+    return lastEndAt ~= nil and lastSession ~= nil and lastSession.mode ~= BOSS and lastSession.mode ~= TRASH
+        and GetTime() - lastEndAt <= DR_WINDOW
+end
+
+local function AddonListen()
+    local want = (state == ARMED and armed ~= nil and armed.mode == DUMMY)
+        or (state == REC and recMode == DUMMY) or DrOpen()
+    want = want and true or false
+    if want and state == IDLE and lastEndAt and not (drTimer.running and drFor == lastEndAt) then
+        drFor = lastEndAt
+        drTimer.Start(DR_WINDOW - (GetTime() - lastEndAt) + 0.1)
+    end
+    if want == addonListen then return end
+    addonListen = want
+    if want then
+        frame:RegisterEvent("CHAT_MSG_ADDON")
+    else
+        frame:UnregisterEvent("CHAT_MSG_ADDON")
+    end
+end
+
+drTimer = ns.NewTimer(AddonListen)
+
 local function UpdateUI()
     ns.Button.Refresh()
     ns.Panel.Refresh()
     ns.CleanStats.StateChanged()
+    AddonListen()
 end
 
 local function Fault(where, err)
@@ -962,6 +990,7 @@ Open = function(trigger, mode, manual, resume, first, subjects, chosen, pre, inf
     end
     Store.Write(ClientLine())
     state = REC
+    recMode = mode
     armed = nil
     regenT, endT, graceWhy = nil, nil, nil
     killAt, killSrv, killGame, killLadder, watchFrom, quietAt, finish = nil, nil, nil, nil, nil, nil, nil
@@ -1637,10 +1666,14 @@ frame.PLAYER_TALENT_UPDATE = frame.CHARACTER_POINTS_CHANGED
 function frame:PLAYER_TALENT_UPDATE_EX()
     if ns.Snapshot.SpecMoved("session") then
         Cache.MarkAll()
+        if state == REC and ns.Snapshot.SpecMoved("group") then
+            Cache.InStream("talentgroup")
+        end
     end
 end
 
 function frame:PLAYER_TALENT_ACTIVE_GROUP_CHANGED()
+    if not ns.Snapshot.SpecMoved("group") then return end
     Cache.MarkAll()
     if state == REC then
         Cache.InStream("talentgroup")
@@ -1715,7 +1748,7 @@ end)
 
 for _, event in ipairs({
     "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_LOGOUT", "PLAYER_TARGET_CHANGED", "PLAYER_REGEN_ENABLED",
-    "PLAYER_REGEN_DISABLED", "CHAT_MSG_ADDON", "PLAYER_EQUIPMENT_CHANGED", "CHARACTER_POINTS_CHANGED",
+    "PLAYER_REGEN_DISABLED", "PLAYER_EQUIPMENT_CHANGED", "CHARACTER_POINTS_CHANGED",
     "PLAYER_TALENT_UPDATE", "GLYPH_ADDED", "GLYPH_REMOVED", "GLYPH_UPDATED", "UPDATE_SHAPESHIFT_FORM",
     "SPELLS_CHANGED", "LEARNED_SPELL_IN_TAB", "ZONE_CHANGED_NEW_AREA", "PLAYER_ENTERING_WORLD", "PLAYER_ALIVE",
     "PLAYER_UNGHOST", "PLAYER_LEAVING_WORLD",
@@ -1758,6 +1791,10 @@ function Session.State()
     if state ~= REC and db and not (db.enabled and (db.dummy or db.boss or db.trash)) then return OFF end
 
     return state
+end
+
+function Session.ArmedMode()
+    return state == ARMED and armed and armed.mode or nil
 end
 
 function Session.Pending()

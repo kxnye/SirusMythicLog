@@ -9,9 +9,9 @@ local Jobs = ns.Jobs
 local concat = table.concat
 local Text = ns.Text
 local floor, min = math.floor, math.min
-local find, match = string.find, string.match
+local find, match, sub = string.find, string.match, string.sub
 
-local DB_VERSION = 6
+local DB_VERSION = 7
 local CHUNK_LINES = 1024
 local CHUNK_BYTES = 16384
 local MODS_CAP = 64
@@ -20,6 +20,11 @@ local CLEAN_CAP = 20
 local LOAD_CAP = 20
 local EVICTED_CAP = 64
 local INSP_CAP = 64
+local STATE_CAP = 64
+local STATES_BYTES = 1048576
+local ATIP_IDS = 512
+local ATIP_PER = 4
+local ATIP_BYTES = 131072
 local SPARE = 1048576
 local WARM_CHUNKS = 64
 local LUA_LIMIT_KB = 614400
@@ -51,6 +56,9 @@ local hinted = false
 local whoOf = setmetatable({}, { __mode = "k" })
 local sizeOf = setmetatable({}, { __mode = "k" })
 local refsOf = setmetatable({}, { __mode = "k" })
+local sigMemo, sigCount = {}, 0
+local statesBytes
+local tipIndex, tipIds, tipBytes
 
 local function DropFights()
     fights, fightOf, closing = nil, nil, nil
@@ -118,12 +126,17 @@ local function Recount()
     for _, line in ipairs(db.errors or {}) do
         dbBytes = dbBytes + #line + 1
     end
-    for _, entry in ipairs(db.clean) do
-        for _, line in ipairs(entry.lines) do
-            dbBytes = dbBytes + #line + 1
+    for _, entries in ipairs({ db.clean, db.states }) do
+        for _, entry in ipairs(entries) do
+            for _, line in ipairs(entry.lines) do
+                dbBytes = dbBytes + #line + 1
+            end
         end
     end
-    for _, list in ipairs({ db.load, db.evicted }) do
+    for _, line in pairs(db.away) do
+        dbBytes = dbBytes + #line + 1
+    end
+    for _, list in ipairs({ db.load, db.evicted, db.atip }) do
         for _, line in ipairs(list) do
             dbBytes = dbBytes + #line + 1
         end
@@ -174,7 +187,7 @@ function Store.Init(saved)
     if saved.boss == nil then
         saved.boss = true
     end
-    for _, key in ipairs({ "sessions", "statics", "staticLast", "mods", "ui", "clean", "load", "evicted" }) do
+    for _, key in ipairs({ "sessions", "statics", "staticLast", "mods", "ui", "clean", "load", "evicted", "states", "atip", "away" }) do
         if type(saved[key]) ~= "table" then
             saved[key] = {}
         end
@@ -189,9 +202,11 @@ function Store.Init(saved)
             session.chunks = {}
         end
     end
-    for _, entry in ipairs(saved.clean) do
-        if type(entry.lines) ~= "table" then
-            entry.lines = {}
+    for _, entries in ipairs({ saved.clean, saved.states }) do
+        for _, entry in ipairs(entries) do
+            if type(entry.lines) ~= "table" then
+                entry.lines = {}
+            end
         end
     end
     saved.nextId = tonumber(saved.nextId) or (#saved.sessions + 1)
@@ -737,6 +752,17 @@ function Store.LastOpen()
     return nil
 end
 
+local function PinnedRefs(used)
+    for _, entries in ipairs({ db.clean, db.states }) do
+        for _, entry in ipairs(entries) do
+            for _, line in ipairs(entry.lines) do
+                CleanRefs(line, used)
+            end
+        end
+    end
+    return used
+end
+
 local function DropUnusedStatics()
     local used = {}
     for _, session in ipairs(db.sessions) do
@@ -744,11 +770,7 @@ local function DropUnusedStatics()
             used[id] = true
         end
     end
-    for _, entry in ipairs(db.clean) do
-        for _, line in ipairs(entry.lines) do
-            CleanRefs(line, used)
-        end
-    end
+    PinnedRefs(used)
     local freed = 0
     for id, static in pairs(db.statics) do
         if not used[id] then
@@ -795,11 +817,7 @@ local function Plan(keep, spare)
             count[id] = (count[id] or 0) + 1
         end
     end
-    for _, entry in ipairs(db.clean) do
-        for _, line in ipairs(entry.lines) do
-            CleanRefs(line, pinned)
-        end
-    end
+    PinnedRefs(pinned)
     local function Free(id)
         local static = db.statics[id]
         if static and not pinned[id] then
@@ -943,6 +961,10 @@ function Store.Reset()
     db.errors = nil
     db.clean = {}
     db.evicted = {}
+    db.states = {}
+    db.atip = {}
+    db.away = {}
+    sigMemo, sigCount, statesBytes, tipIndex = {}, 0, nil, nil
     dbBytes = 0
     Recount()
     shedDone = false
@@ -982,16 +1004,188 @@ function Store.AddClean(line, info)
         dbBytes = dbBytes - #old - 1
         CleanRefs(old, gone)
     end
-    local kept = {}
-    for _, other in ipairs(db.clean) do
-        for _, rest in ipairs(other.lines) do
-            CleanRefs(rest, kept)
-        end
-    end
+    local kept = PinnedRefs({})
     for id in pairs(kept) do
         gone[id] = nil
     end
     if next(gone) then
         dbBytes = dbBytes - DropUnusedStatics()
     end
+end
+
+function Store.Ready()
+    return db ~= nil
+end
+
+function Store.AddLoad(line)
+    Store.AddLine(db.load, line, LOAD_CAP)
+end
+
+function Store.SetAway(guid, line)
+    local old = db.away[guid]
+    dbBytes = dbBytes + #line + 1 - (old and #old + 1 or 0)
+    db.away[guid] = line
+end
+
+function Store.TakeAway(guid)
+    local line = db.away[guid]
+    if line then
+        db.away[guid] = nil
+        dbBytes = dbBytes - #line - 1
+    end
+    return line
+end
+
+local function StatesBytes()
+    if not statesBytes then
+        statesBytes = 0
+        for _, entry in ipairs(db.states) do
+            for _, line in ipairs(entry.lines) do
+                statesBytes = statesBytes + #line + 1
+            end
+        end
+    end
+    return statesBytes
+end
+
+local function StateEntry(create)
+    local realm, guid = Store.Owner()
+    if not guid then return nil end
+    for _, entry in ipairs(db.states) do
+        if Store.Owns(entry, realm, guid) then return entry end
+    end
+    if not create then return nil end
+    local entry = { player = guid, realm = realm, lines = {} }
+    db.states[#db.states + 1] = entry
+    return entry
+end
+
+local function SigOf(line, sigOf)
+    local sig = sigMemo[line]
+    if sig == nil then
+        if sigCount >= 4 * STATE_CAP then
+            sigMemo, sigCount = {}, 0
+        end
+        sig = sigOf(line) or false
+        sigMemo[line] = sig
+        sigCount = sigCount + 1
+    end
+    return sig
+end
+
+function Store.FindState(sig, sigOf)
+    local entry = StateEntry(false)
+    if not entry then return nil end
+    local lines = entry.lines
+    for i = #lines, 1, -1 do
+        local line = lines[i]
+        if sigMemo[line] == nil then
+            Jobs.Yield()
+        end
+        if lines[i] ~= line then return nil end
+        if SigOf(line, sigOf) == sig then return i end
+    end
+end
+
+local function DropStateLine(entry, index)
+    local old = table.remove(entry.lines, index)
+    dbBytes = dbBytes - #old - 1
+    statesBytes = StatesBytes() - #old - 1
+    sigMemo[old] = nil
+    return old
+end
+
+function Store.AddState(line, info, sig)
+    local entry = StateEntry(true)
+    for key, value in pairs(info) do
+        entry[key] = value
+    end
+    local size = StatesBytes()
+    local gone = {}
+    while #entry.lines >= STATE_CAP do
+        CleanRefs(DropStateLine(entry, 1), gone)
+        size = StatesBytes()
+    end
+    while size + #line + 1 > STATES_BYTES do
+        local most
+        for _, other in ipairs(db.states) do
+            if #other.lines > 0 and (not most or #other.lines > #most.lines) then
+                most = other
+            end
+        end
+        if not most then break end
+        CleanRefs(DropStateLine(most, 1), gone)
+        size = StatesBytes()
+    end
+    entry.lines[#entry.lines + 1] = line
+    dbBytes = dbBytes + #line + 1
+    statesBytes = StatesBytes() + #line + 1
+    sigMemo[line] = sig
+    sigCount = sigCount + 1
+    if next(gone) then
+        for id in pairs(PinnedRefs({})) do
+            gone[id] = nil
+        end
+        if next(gone) then
+            dbBytes = dbBytes - DropUnusedStatics()
+        end
+    end
+end
+
+function Store.ReplaceState(index, line)
+    local entry = StateEntry(false)
+    local old = entry and entry.lines[index]
+    if not old then return false end
+    entry.lines[index] = line
+    dbBytes = dbBytes + #line - #old
+    statesBytes = StatesBytes() + #line - #old
+    sigMemo[line], sigMemo[old] = sigMemo[old], nil
+    return old
+end
+
+function Store.StateLine(index)
+    local entry = StateEntry(false)
+    return entry and entry.lines[index]
+end
+
+local function TipIndex()
+    if tipIndex then return end
+    tipIndex, tipIds, tipBytes = {}, 0, 0
+    for _, line in ipairs(db.atip) do
+        local sp, k = match(line, "^ATIP;sp=(%d+);k=(%d+);text=")
+        sp, k = tonumber(sp), tonumber(k)
+        if sp and k then
+            local known = tipIndex[sp]
+            if not known then
+                known = { n = 0 }
+                tipIndex[sp] = known
+                tipIds = tipIds + 1
+            end
+            known[sub(line, #("ATIP;sp=" .. sp .. ";k=" .. k .. ";text=") + 1)] = k
+            known.n = math.max(known.n, k)
+        end
+        tipBytes = tipBytes + #line + 1
+    end
+end
+
+function Store.AuraTip(sp, text)
+    TipIndex()
+    local known = tipIndex[sp]
+    local escaped = ns.Esc(text)
+    if known and known[escaped] then return known[escaped] end
+    if not known and tipIds >= ATIP_IDS then return nil end
+    if known and known.n >= ATIP_PER then return nil end
+    local k = known and known.n + 1 or 1
+    local line = "ATIP;sp=" .. sp .. ";k=" .. k .. ";text=" .. escaped
+    if tipBytes + #line + 1 > ATIP_BYTES then return nil end
+    if not known then
+        known = { n = 0 }
+        tipIndex[sp] = known
+        tipIds = tipIds + 1
+    end
+    known[escaped], known.n = k, k
+    db.atip[#db.atip + 1] = line
+    tipBytes = tipBytes + #line + 1
+    dbBytes = dbBytes + #line + 1
+    return k
 end
