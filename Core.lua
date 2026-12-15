@@ -1,6 +1,6 @@
 local _, ns = ...
 
-ns.VERSION = "1.4.2"
+ns.VERSION = "1.4.3"
 ns.FORMAT = 7
 ns.SCHEMA = 12
 ns.loadStart = debugprofilestop()
@@ -13,7 +13,7 @@ local errorSaid = false
 ns.FULL_TEXT = "Место переполнено, новые логи не будут записаны, отправьте файл и/или очистите список"
 
 function ns.Print(text)
-    DEFAULT_CHAT_FRAME:AddMessage("|cff66ccffSIRUS MYTHIC LOG|r " .. text)
+    pcall(DEFAULT_CHAT_FRAME.AddMessage, DEFAULT_CHAT_FRAME, "|cff66ccffSIRUS MYTHIC LOG|r " .. text)
 end
 
 function ns.SayError()
@@ -445,6 +445,32 @@ function ns.ScanPair(method, ...)
     scanner:Hide()
     return count, texts, rights, RETRIEVING_ITEM_INFO ~= nil and texts[1] == RETRIEVING_ITEM_INFO
 end
+
+local FILES = {
+    Jobs = "Jobs.lua", Data = "Data.lua", Store = "Database.lua", Journal = "Recording\\Journal.lua",
+    Target = "Recording\\Encounter.lua", Stream = "Recording\\Stream.lua", Snapshot = "Recording\\Snapshot.lua",
+    Recorder = "Recording\\Recorder.lua", Units = "Recording\\Units.lua", Cooldowns = "Recording\\Cooldowns.lua",
+    Roster = "Recording\\Roster.lua", ClassState = "Recording\\ClassState.lua", Pet = "Recording\\Pet.lua",
+    Watch = "Recording\\Watch.lua", CombatLog = "Recording\\CombatLog.lua", Session = "Recording\\Session.lua",
+    Kit = "Interface\\SlashCommands.lua", Button = "Interface\\MinimapButton.lua", Panel = "Interface\\RecordsWindow.lua",
+}
+
+local loaded = CreateFrame("Frame")
+loaded:SetScript("OnEvent", function()
+    local missing = {}
+    for key, file in pairs(FILES) do
+        if ns[key] == nil then
+            missing[#missing + 1] = file
+        end
+    end
+    if #missing == 0 then return end
+    table.sort(missing)
+    if ns.Store then
+        pcall(ns.Store.AddError, KV("ERROR", "time", Stamp(), "where", "load", "text", concat(missing, ",")))
+    end
+    ns.Print("аддон обновлён не полностью: перезапустите игру, /reload не поможет.")
+end)
+loaded:RegisterEvent("PLAYER_LOGIN")
 
 ns.ENCHANT_TIME = ns.FormatPatterns("ITEM_ENCHANT_TIME_LEFT_SEC", "ITEM_ENCHANT_TIME_LEFT_MIN", "ITEM_ENCHANT_TIME_LEFT_HOURS",
     "ITEM_ENCHANT_TIME_LEFT_DAYS")

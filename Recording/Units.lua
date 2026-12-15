@@ -973,7 +973,7 @@ end
 
 frame:SetScript("OnEvent", function(_, event, token)
     if event == "UNIT_AURA" then
-        if live or token == "player" then
+        if token and (live or token == "player") then
             ns.Recorder.Run(OnAura, "aura", token)
         end
     elseif not live and LIVE_SET[event] then

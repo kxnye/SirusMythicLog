@@ -3,6 +3,10 @@ local addonName, ns = ...
 local Snapshot, Book, Cache, Modifier, CleanStats = {}, {}, {}, {}, {}
 ns.Snapshot, ns.Book, ns.Cache, ns.Modifier, ns.CleanStats = Snapshot, Book, Cache, Modifier, CleanStats
 
+function CleanStats.StateChanged() end
+function CleanStats.Resume() end
+function CleanStats.Probes() end
+
 local D = ns.Data
 local Store = ns.Store
 local KV = ns.KV
@@ -1067,7 +1071,9 @@ ns.OnEvent(sheet, function(_, event, unit)
         end
     elseif unit == "player" or SHEET_PLAYER[event] then
         Cache.Changed(event)
-        ns.Watch.Sheet()
+        if ns.Watch then
+            ns.Watch.Sheet()
+        end
     end
 end)
 sheet:RegisterEvent("PLAYER_ENTERING_WORLD")
@@ -1523,11 +1529,12 @@ end
 local retakeTimer
 local function RetakeNow()
     if Held(RetakeNow) then return end
-    if post then
-        ns.Jobs.Finish(post.job)
+    local entry = post
+    if entry then
+        ns.Jobs.Finish(entry.job)
     end
-    if not post or ns.InCombat() or ns.Recorder.Active() then return end
-    if GetTime() - post.at > RETAKE_WINDOW then
+    if not entry or post ~= entry or ns.InCombat() or ns.Recorder.Active() then return end
+    if GetTime() - entry.at > RETAKE_WINDOW then
         post = nil
         return
     end
@@ -1535,15 +1542,17 @@ local function RetakeNow()
         retakeTimer.Start(RETAKE_QUIET - (GetTime() - changedAt) + 0.01)
         return
     end
-    local old = post.lines
-    post.retakes = post.retakes + 1
-    local why = post.why or "change"
-    local text, lines = AfterText(post.session, ";retakes=" .. post.retakes .. ";why=" .. why, function(new)
+    local old = entry.lines
+    local retakes = entry.retakes + 1
+    local why = entry.why or "change"
+    local text, lines = AfterText(entry.session, ";retakes=" .. retakes .. ";why=" .. why, function(new)
         return AuraDelta(old, new)
     end)
-    if Store.ReplaceChunk(post.session, post.index, text) then
-        post.lines = lines
-        post.why = nil
+    if post ~= entry then return end
+    if Store.Holds(entry.session) and Store.ReplaceChunk(entry.session, entry.index, text) then
+        entry.retakes = retakes
+        entry.lines = lines
+        entry.why = nil
     else
         post = nil
     end
